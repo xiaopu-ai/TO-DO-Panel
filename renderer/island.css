@@ -20,6 +20,7 @@
   --color-ok: #30d978;
   --color-warn: #ff9352;
   --color-danger: #ff5f57;
+  --color-recording: #ffd33d;
   --color-todo: #ff9352;
   --color-focus: #6ea8ff;
   --color-hover: rgba(255, 255, 255, 0.08);
@@ -233,6 +234,24 @@ button {
 
 .island-ear[data-level='danger'] .ear-value {
   color: var(--color-danger);
+}
+
+/* 用量仍在原位实时更新，黄灯消失时直接显示新数值。 */
+#ear-left.recording-feedback .ear-value {
+  position: relative;
+  color: transparent;
+}
+
+#ear-left.recording-feedback .ear-value::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-recording);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--color-recording) 55%, transparent);
 }
 
 @keyframes ear-breathe {

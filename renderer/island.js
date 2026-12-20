@@ -405,6 +405,13 @@ alertElement.addEventListener('keydown', (event) => {
 window.addEventListener('blur', () => reportAlertHover(false));
 
 api.onLayout(applyLayout);
+let recordingFeedbackTimer = null;
+api.onRecordingFeedback(() => {
+  if (metrics.mode !== 'live' || ears.left.hidden) return;
+  clearTimeout(recordingFeedbackTimer);
+  ears.left.classList.add('recording-feedback');
+  recordingFeedbackTimer = setTimeout(() => ears.left.classList.remove('recording-feedback'), 700);
+});
 api.onUsage((usage) => {
   tools = usage && Array.isArray(usage.tools) ? usage.tools : [];
   renderUsage();
