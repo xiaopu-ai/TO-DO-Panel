@@ -4783,6 +4783,7 @@ body {
   flex-direction: column;
   overflow-y: auto;
   padding-right: 3px;
+  color-scheme: dark;
 }
 .settings-column-primary > .settings-card { flex: 0 0 auto; }
 .settings-home-modules-card { display: flex; flex-direction: column; }
