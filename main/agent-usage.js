@@ -4,7 +4,7 @@
 // 不装钩子、不调任何网络接口、不碰凭证。
 //
 //   Codex   ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
-//           event_msg.token_count 自带上下文窗口与 5 小时 / 每周额度，
+//           event_msg.token_count 自带上下文窗口与各周期额度，
 //           task_started / task_complete 给出运行状态。
 //   Claude  ~/.claude/projects/<项目>/<会话>.jsonl
 //           主线 assistant 消息的 usage 给出上下文占用；记录里没有额度，
@@ -64,7 +64,7 @@ function firstLine(text, maxLength = 120) {
   return line.replace(/\s+/g, ' ').slice(0, maxLength);
 }
 
-function normalizeQuotaWindow(value, nowMs) {
+function normalizeQuotaWindow(value, nowMs, windowMinutes = positiveInt(value?.window_minutes)) {
   if (!value || typeof value !== 'object') return null;
   const usedPercent = clampPercent(value.used_percent ?? value.used_percentage ?? value.usedPercent);
   if (usedPercent === null) return null;
@@ -76,8 +76,8 @@ function normalizeQuotaWindow(value, nowMs) {
     resetsAt = Date.parse(value.resets_at ?? value.resetsAt) || 0;
   }
   // 窗口已经重置而记录还是旧值：用量归零比显示一个过期的高水位更接近事实。
-  if (resetsAt && nowMs && resetsAt <= nowMs) return { usedPercent: 0, resetsAt: 0, stale: true };
-  return { usedPercent, resetsAt, stale: false };
+  if (resetsAt && nowMs && resetsAt <= nowMs) return { usedPercent: 0, resetsAt: 0, stale: true, windowMinutes };
+  return { usedPercent, resetsAt, stale: false, windowMinutes };
 }
 
 function parseCodexSession(text, options = {}) {
@@ -228,8 +228,8 @@ function normalizeClaudeStatusline(payload, nowMs = Date.now()) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const limits = payload.rate_limits && typeof payload.rate_limits === 'object' ? payload.rate_limits : null;
   if (!limits) return null;
-  const primary = normalizeQuotaWindow(limits.five_hour, nowMs);
-  const secondary = normalizeQuotaWindow(limits.seven_day, nowMs);
+  const primary = normalizeQuotaWindow(limits.five_hour, nowMs, 5 * 60);
+  const secondary = normalizeQuotaWindow(limits.seven_day, nowMs, 7 * 24 * 60);
   if (!primary && !secondary) return null;
   return { primary, secondary, plan: '', receivedAt: nowMs };
 }

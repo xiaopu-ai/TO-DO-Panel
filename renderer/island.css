@@ -339,7 +339,7 @@ button {
 .peek-meter {
   display: grid;
   height: var(--row-h);
-  grid-template-columns: var(--label-w) minmax(0, 1fr) var(--value-w) var(--note-w);
+  grid-template-columns: minmax(var(--label-w), max-content) minmax(0, 1fr) var(--value-w) var(--note-w);
   align-items: center;
   column-gap: var(--space-4);
   font-size: var(--font-meta);
