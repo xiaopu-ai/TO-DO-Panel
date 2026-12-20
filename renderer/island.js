@@ -64,6 +64,15 @@ function formatTokens(value) {
 const resetTimeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 const resetDayFormat = new Intl.DateTimeFormat('zh-CN', { weekday: 'short' });
 
+// Codex 可能只在 primary 上报周额度，不能按窗口位置推断周期。
+function formatQuotaWindow(minutes) {
+  if (!minutes) return '额度';
+  if (minutes === 7 * 24 * 60) return '本周';
+  if (minutes > 1440 && minutes % 1440 === 0) return `${minutes / 1440} 天`;
+  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
+  return `${minutes} 分钟`;
+}
+
 function formatReset(resetsAt) {
   if (!resetsAt) return '';
   const date = new Date(resetsAt);
@@ -120,11 +129,21 @@ function isUnread(tool) {
 }
 
 function renderEar(node, tool) {
+  if (node === ears.left && metrics.recording) {
+    node.hidden = false;
+    node.dataset.state = 'recording';
+    node.dataset.unread = 'false';
+    node.querySelector('.ear-glyph').hidden = !tool;
+    if (tool) node.querySelector('use').setAttribute('href', `#glyph-${tool.tool}`);
+    node.setAttribute('aria-label', '录音中，点击展开面板');
+    return;
+  }
   if (!tool) {
     node.hidden = true;
     return;
   }
   node.hidden = false;
+  node.querySelector('.ear-glyph').hidden = false;
   const hasPercent = Number.isFinite(tool.contextPercent);
   const percent = hasPercent ? Math.round(tool.contextPercent) : null;
   node.dataset.state = tool.state;
@@ -168,8 +187,9 @@ function renderPeek() {
 
     const quota = tool.quota;
     if (quota && (quota.primary || quota.secondary)) {
-      if (quota.primary) block.append(meterRow('5 小时', quota.primary.usedPercent, formatReset(quota.primary.resetsAt)));
-      if (quota.secondary) block.append(meterRow('本周', quota.secondary.usedPercent, formatReset(quota.secondary.resetsAt)));
+      for (const period of [quota.primary, quota.secondary]) {
+        if (period) block.append(meterRow(formatQuotaWindow(period.windowMinutes), period.usedPercent, formatReset(period.resetsAt)));
+      }
     } else {
       block.append(emptyRow('额度', tool.tool === 'claude' ? '未接入状态栏上报' : '暂无数据'));
     }
@@ -211,7 +231,9 @@ function openShell(contentClass) {
   root.classList.remove('show-peek', 'show-alert');
   root.classList.add(contentClass);
   requestAnimationFrame(() => {
-    requestAnimationFrame(() => root.classList.add('is-open'));
+    requestAnimationFrame(() => {
+      if (root.classList.contains(contentClass)) root.classList.add('is-open');
+    });
   });
 }
 
@@ -312,15 +334,17 @@ api.onHover(setPointerInside);
 function openPanel() {
   openTimer = clearTimer(openTimer);
   acknowledgeAll();
+  if (alertVisible) hideAlert(alertEventId);
   api.openPanel();
 }
 
 ears.left.addEventListener('click', openPanel);
 ears.right.addEventListener('click', openPanel);
 peekElement.addEventListener('click', openPanel);
-// 耳朵之间那段正对着物理刘海 / 折叠条，点它同样是「展开面板」。
-shell.addEventListener('click', () => {
-  if (metrics.mode === 'live' || metrics.mode === 'peek') openPanel();
+// 提醒出现时顶部仍是面板入口，下方卡片保留任务跳转行为。
+shell.addEventListener('click', (event) => {
+  if (metrics.mode === 'alert' && event.clientY >= metrics.menuBarHeight) return;
+  if (metrics.mode !== 'hidden') openPanel();
 });
 
 // ---------- 提醒 ----------

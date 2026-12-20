@@ -59,7 +59,9 @@ const {
   createForegroundMediaPermissionCoordinator,
 } = require('./main-services');
 const { createAgentUsageMonitor } = require('./main/agent-usage');
+const { testApiConnection } = require('./main/api-connection');
 const { createNotchGeometry } = require('./main/notch-geometry');
+const { startFnMonitor } = require('./main/fn-shortcut');
 const { createMusicPlayers, normalizeMusicPreference } = require('./main/music-players');
 const {
   buildPermissionList,
@@ -282,6 +284,7 @@ let islandWindow = null;
 let islandWindowReady = false;
 let islandPeekHeight = 0;
 let islandMode = 'hidden';
+let recordingIndicator = false;
 let islandHotRect = null; // 岛实际占据的屏幕区域，供悬停 + 空格判断
 let islandAlertDisplay = null; // 提醒出现时锁定的屏幕，避免中途跟着光标跳屏
 let agentMonitorEnabled = false;
@@ -317,6 +320,10 @@ let clipPollingGeneration = 0;
 let spaceShortcutTimer = null;
 let spaceShortcutRegistered = false;
 let configuredShortcut = '';
+let recordingShortcut = '';
+let releaseRecordingShortcut = null;
+let changingRecordingShortcut = false;
+let shortcutCapture = null;
 let previousPasteTarget = null;
 let clipFeatureEnabled = false;
 let windowScanCache = new Map();
@@ -742,7 +749,8 @@ function getIslandLayout() {
   const menuBarHeight = getCollapsedHeight(display);
   const coreWidth = notchGeometry.coreWidth(display);
   const tools = live ? islandTools() : [];
-  const leftEar = tools.length > 0 ? ISLAND_EAR_WIDTH : 0;
+  const showRecording = recordingIndicator && (alert || currentMode !== 'expanded');
+  const leftEar = tools.length > 0 || showRecording ? ISLAND_EAR_WIDTH : 0;
   const rightEar = tools.length > 1 ? ISLAND_EAR_WIDTH : 0;
   const screenCenter = area.x + area.width / 2;
 
@@ -757,7 +765,7 @@ function getIslandLayout() {
   if (alert || peek) {
     mode = alert ? 'alert' : 'peek';
     height = menuBarHeight + (alert ? ISLAND_ALERT_BODY_HEIGHT : islandPeekHeight);
-  } else if (live) {
+  } else if (live || showRecording) {
     mode = 'live';
     height = menuBarHeight;
   }
@@ -778,6 +786,7 @@ function getIslandLayout() {
       earWidth: ISLAND_EAR_WIDTH,
       leftEar: leftEar > 0,
       rightEar: rightEar > 0,
+      recording: showRecording,
       hasNotch: notchGeometry.hasNotch(display),
     },
   };
@@ -861,6 +870,16 @@ function sendIslandUsage() {
     updatedAt: usageSnapshot.updatedAt,
   });
 }
+
+function setRecordingIndicator(active) {
+  if (process.platform !== 'darwin' || recordingIndicator === active) return;
+  recordingIndicator = active;
+  if (!isQuitting) syncIsland();
+}
+
+ipcMain.on('recording:indicator', (event, active) => {
+  if (event.sender === mainWindow?.webContents) setRecordingIndicator(active === true);
+});
 
 function recoverClosedTaskNotificationWindow(targetWindow) {
   if (islandWindow !== targetWindow) return;
@@ -1197,7 +1216,10 @@ ipcMain.on('island:open-panel', (event) => {
 
 const notchGeometry = createNotchGeometry({
   fallbackWidth: COLLAPSED_WIDTH,
-  onChange: () => syncIsland(),
+  onChange: () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('window:metrics-changed', getLayoutMetrics());
+    syncIsland();
+  },
 });
 
 const agentUsageMonitor = createAgentUsageMonitor({
@@ -1281,6 +1303,7 @@ function createWindow() {
 
   // 失焦时让渲染层走完整退场动画，再由渲染层请求缩小原生窗口。
   mainWindow.on('blur', () => {
+    stopShortcutCapture();
     if (mediaPermissionRequests > 0 || transientSystemInteractionRequests > 0) {
       cameraBlurDeferred = true;
       return;
@@ -1296,6 +1319,10 @@ function createWindow() {
 
   // 页面重载（工作区恢复 / 切换）后旧的导入投递作废，等新页面重新声明就绪。
   mainWindow.webContents.on('did-start-loading', resetTodoInboxRenderer);
+  mainWindow.webContents.on('did-start-loading', stopShortcutCapture);
+  mainWindow.webContents.on('did-start-loading', () => setRecordingIndicator(false));
+  mainWindow.webContents.on('render-process-gone', () => setRecordingIndicator(false));
+  mainWindow.webContents.on('render-process-gone', stopShortcutCapture);
   mainWindow.webContents.on('render-process-gone', resetTodoInboxRenderer);
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
@@ -1309,6 +1336,7 @@ function createWindow() {
     cancelCollapseWatchdog();
     hideWhenCollapsed = false;
     mainWindow = null;
+    setRecordingIndicator(false);
   });
 
   mainWindow.on('close', (event) => {
@@ -1395,6 +1423,7 @@ function readAppSettings() {
   return {
     features,
     shortcut: isValidPanelShortcut(stored.shortcut) ? stored.shortcut : 'Space',
+    recordingShortcut: isValidRecordingShortcut(stored.recordingShortcut) ? stored.recordingShortcut : '',
     defaultTab: normalizeDefaultTabPreference(stored.defaultTab, features),
     agentMonitor: stored.agentMonitor !== false,
     musicPlayer: normalizeMusicPreference(stored.musicPlayer),
@@ -1405,7 +1434,7 @@ function readAppSettings() {
 }
 
 function publicAppSettings() {
-  return { ...readAppSettings(), autoLaunch: isAutoLaunchEnabled() };
+  return { ...readAppSettings(), recordingShortcutActive: Boolean(recordingShortcut), autoLaunch: isAutoLaunchEnabled() };
 }
 
 function saveAppSettings(settings) {
@@ -1505,6 +1534,112 @@ function isValidPanelShortcut(shortcut) {
     && /^(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Space|Tab|Escape|Left|Right|Up|Down|Home|End|PageUp|PageDown|Backspace|Delete|Enter)$/.test(key);
 }
 
+function isValidRecordingShortcut(shortcut) {
+  if (platformPolicy.recordingTap(shortcut)) return process.platform === 'darwin';
+  // 避免普通单键或 Shift + 字母在正常输入时误开麦克风。
+  return isValidPanelShortcut(shortcut) && /(?:^|\+)(CommandOrControl|Command|Control|Option|Alt)\+/.test(shortcut);
+}
+
+// 仅在录入单键时临时监听 Fn。其他功能键在聚焦的录入框内处理。
+function stopShortcutCapture() {
+  shortcutCapture?.stop?.();
+  shortcutCapture = null;
+}
+
+async function captureRecordingKey(event, enabled) {
+  if (process.platform !== 'darwin' || !mainWindow || event.sender !== mainWindow.webContents) {
+    return { ok: false, error: 'invalid' };
+  }
+  stopShortcutCapture();
+  if (!enabled) return { ok: true };
+  if (!mainWindow.isFocused()) return { ok: false, error: 'unfocused' };
+  const capture = {
+    send(key) {
+      if (shortcutCapture !== capture || !mainWindow?.isFocused()) return;
+      event.sender.send('shortcut:captured-key', key);
+    },
+  };
+  shortcutCapture = capture;
+  const binding = await startFnMonitor(false, () => capture.send('Fn'), () => {
+    if (shortcutCapture === capture) capture.send('');
+  });
+  if (shortcutCapture !== capture) {
+    binding.stop?.();
+    return { ok: false, error: 'cancelled' };
+  }
+  capture.stop = binding.stop;
+  return binding.error ? { ok: false, error: binding.error } : { ok: true };
+}
+
+function notifyShortcutSettings() {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings:changed', publicAppSettings());
+}
+
+async function bindRecordingShortcut(shortcut) {
+  const tap = platformPolicy.recordingTap(shortcut);
+  const accelerator = tap?.key || shortcut;
+  const toggle = () => {
+    if (shortcutCapture || !mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('shortcut:toggle-recording');
+  };
+  if (tap?.key === 'Fn') {
+    return startFnMonitor(tap.double, () => {
+      if (recordingShortcut === shortcut) toggle();
+    }, () => {
+      recordingShortcut = '';
+      releaseRecordingShortcut = null;
+      notifyShortcutSettings();
+    });
+  }
+  let lastPress = 0;
+  try {
+    const registered = globalShortcut.register(accelerator, () => {
+      if (shortcutCapture) {
+        lastPress = 0;
+        if (tap) shortcutCapture.send(accelerator);
+        return;
+      }
+      const now = Date.now();
+      const elapsed = now - lastPress;
+      lastPress = now;
+      if (tap && recordingShortcut.startsWith('Double')) {
+        if (elapsed >= 60 && elapsed <= 450) {
+          lastPress = 0;
+          toggle();
+        }
+      } else if (elapsed >= 650) toggle();
+    });
+    if (registered) return { stop: () => globalShortcut.unregister(accelerator) };
+  } catch {}
+  return { error: 'occupied' };
+}
+
+async function setRecordingShortcut(shortcut, persist = false) {
+  if (changingRecordingShortcut) return { ok: false, error: 'busy' };
+  if (shortcut && shortcut === configuredShortcut) return { ok: false, error: 'occupied' };
+  changingRecordingShortcut = true;
+  try {
+    const key = platformPolicy.recordingTap(shortcut)?.key;
+    const reuse = key && key !== 'Fn' && key === platformPolicy.recordingTap(recordingShortcut)?.key;
+    const changed = !reuse && (shortcut !== recordingShortcut || (persist && key === 'Fn'));
+    const binding = changed && shortcut ? await bindRecordingShortcut(shortcut) : {};
+    if (binding.error) return { ok: false, error: binding.error };
+    // 先确认新监听可用且设置已写入，再释放旧绑定。
+    if (isQuitting || (persist && !saveAppSettings({ ...readAppSettings(), recordingShortcut: shortcut }))) {
+      binding.stop?.();
+      return { ok: false, error: 'save_failed' };
+    }
+    if (changed) {
+      releaseRecordingShortcut?.();
+      releaseRecordingShortcut = binding.stop;
+    }
+    recordingShortcut = shortcut;
+    return { ok: true };
+  } finally {
+    changingRecordingShortcut = false;
+  }
+}
+
 function setPanelShortcut(shortcut) {
   if (!isValidPanelShortcut(shortcut)) return false;
   const previousShortcut = configuredShortcut || 'Space';
@@ -1545,7 +1680,7 @@ function applyAppSettings() {
     saveAppSettings(settings);
     setPanelShortcut('Space');
   }
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings:changed', publicAppSettings());
+  setRecordingShortcut(settings.recordingShortcut).then(notifyShortcutSettings);
 }
 
 function openRendererPanel(channel) {
@@ -1762,6 +1897,7 @@ ipcMain.handle('settings:set-auto-launch', (event, enabled) => {
 });
 ipcMain.handle('settings:set-shortcut', (event, accelerator) => {
   if (!isValidPanelShortcut(accelerator)) return { ok: false, error: 'invalid' };
+  if (accelerator === readAppSettings().recordingShortcut) return { ok: false, error: 'occupied' };
   if (!setPanelShortcut(accelerator)) return { ok: false, error: 'occupied' };
   const next = readAppSettings();
   next.shortcut = accelerator;
@@ -1769,6 +1905,17 @@ ipcMain.handle('settings:set-shortcut', (event, accelerator) => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings:changed', publicAppSettings());
   refreshTrayMenu();
   return { ok: true, shortcut: accelerator };
+});
+ipcMain.handle('settings:capture-recording-key', captureRecordingKey);
+ipcMain.handle('settings:set-recording-shortcut', async (event, accelerator) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return { ok: false, error: 'invalid' };
+  if (accelerator !== '' && !isValidRecordingShortcut(accelerator)) return { ok: false, error: 'invalid' };
+  if (accelerator && accelerator === configuredShortcut) return { ok: false, error: 'occupied' };
+  // 首次授权在用户设置快捷键时完成，后台触发不唤起授权窗口。
+  if (accelerator && !(await requestMacMediaAccess('microphone'))) return { ok: false, error: 'permission' };
+  const result = await setRecordingShortcut(accelerator, true);
+  if (result.ok) notifyShortcutSettings();
+  return result;
 });
 ipcMain.handle('workspace:get', () => ({ path: workspaceRoot(), portable: workspaceRoot() !== app.getPath('userData') }));
 ipcMain.handle('workspace:load-data', () => {
@@ -1970,6 +2117,7 @@ ipcMain.handle('todo-inbox:complete', (event, token, result) => {
 function getLayoutMetrics(display) {
   const d = display || getWindowDisplay();
   return {
+    notchWidth: notchGeometry.coreWidth(d),
     stripHeight: getCollapsedHeight(d), // 折叠黑条总高（= 菜单栏高 = 物理刘海高，不含唇边）
     menuBarHeight: getMenuBarHeight(d), // 折叠态菜单栏带高（折叠条上半部分被其拦截）
     chromeY: EXPANDED_CHROME_Y,
@@ -2020,7 +2168,10 @@ async function requestMacMediaAccess(mediaType) {
 
 // macOS 渲染层 getUserMedia 不会自动弹 TCC 授权，必须由主进程申请摄像头/麦克风权限。
 ipcMain.handle('media:camera', () => requestMacMediaAccess('camera'));
-ipcMain.handle('media:microphone', () => requestMacMediaAccess('microphone'));
+ipcMain.handle('media:microphone', (event, background) => {
+  if (background && process.platform === 'darwin') return systemPreferences.getMediaAccessStatus('microphone') === 'granted';
+  return requestMacMediaAccess('microphone');
+});
 
 ipcMain.handle('tasks:recent', () => taskCompletionHistory);
 
@@ -2259,18 +2410,19 @@ async function fetchFaviconDataUrl(pageUrl, html) {
 
 async function enrichLinkMetadata(url, title) {
   const config = resolveLlmConfig();
-  if (!config.apiKey || !config.model) return { title, category: '' };
+  if (!config.enabled || !config.apiKey || !config.model) return { title, category: '' };
+  const { signal } = apiRequests.llm;
   const endpoint = config.baseUrl.endsWith('/chat/completions')
     ? config.baseUrl
     : `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const safeEndpoint = await validatePublicHttpUrl(endpoint);
-  if (!safeEndpoint) return { title, category: '' };
+  if (!safeEndpoint || signal.aborted) return { title, category: '' };
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), LINK_FETCH_TIMEOUT_MS);
   try {
     const response = await fetch(safeEndpoint, {
       method: 'POST',
-      signal: controller.signal,
+      signal: AbortSignal.any([signal, controller.signal]),
       headers: {
         Authorization: `Bearer ${config.apiKey}`,
         'Content-Type': 'application/json',
@@ -2368,6 +2520,8 @@ ipcMain.handle('links:inspect', (event, url) => inspectLink(url));
 
 ipcMain.handle('smart:organize-material', async (event, payload) => {
   const config = resolveLlmConfig();
+  if (!config.enabled) return { ok: false, error: 'disabled' };
+  const { signal } = apiRequests.llm;
   const kind = payload && payload.kind === 'note' ? 'note' : 'material';
   const transcript = String(payload && payload.text || '').trim().slice(0, 8000);
   if (!transcript) return { ok: false, error: 'empty_text' };
@@ -2376,13 +2530,14 @@ ipcMain.handle('smart:organize-material', async (event, payload) => {
     ? config.baseUrl
     : `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const safeEndpoint = await validatePublicHttpUrl(endpoint);
+  if (signal.aborted) return { ok: false, error: 'disabled' };
   if (!safeEndpoint) return { ok: false, error: 'invalid_endpoint' };
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 9000);
   try {
     const response = await fetch(safeEndpoint, {
       method: 'POST',
-      signal: controller.signal,
+      signal: AbortSignal.any([signal, controller.signal]),
       headers: { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: config.model,
@@ -3117,7 +3272,7 @@ function getTranscriptionSettingsPath() {
   return path.join(app.getPath('userData'), TRANSCRIPTION_SETTINGS_FILE);
 }
 
-function readStoredTranscriptionSettings() {
+function readStoredTranscriptionSettings({ migrate = true } = {}) {
   const currentPath = getTranscriptionSettingsPath();
   const legacyPath = path.join(app.getPath('appData'), 'notch-todo', TRANSCRIPTION_SETTINGS_FILE);
   const readSettings = (settingsPath) => {
@@ -3131,7 +3286,7 @@ function readStoredTranscriptionSettings() {
   const current = readSettings(currentPath);
   const legacy = currentPath === legacyPath ? {} : readSettings(legacyPath);
   const selected = selectTranscriptionSettings(current, legacy);
-  if (!Object.keys(current).length && Object.keys(selected).length && currentPath !== legacyPath) {
+  if (migrate && !Object.keys(current).length && Object.keys(selected).length && currentPath !== legacyPath) {
     try {
       fs.mkdirSync(path.dirname(currentPath), { recursive: true });
       fs.writeFileSync(currentPath, JSON.stringify(selected), { mode: 0o600 });
@@ -3157,17 +3312,16 @@ function decryptStoredSecret(value) {
   }
 }
 
-function resolveLlmConfig() {
-  const settings = readStoredTranscriptionSettings();
+function resolveLlmConfig(settings = readStoredTranscriptionSettings()) {
   return {
+    enabled: settings.llmEnabled !== false,
     apiKey: String(process.env.NOTCH_LLM_API_KEY || decryptStoredSecret(settings.encryptedLlmApiKey)).trim(),
     baseUrl: String(settings.llmBaseUrl || 'https://api.deepseek.com').trim(),
     model: String(settings.llmModel || 'deepseek-v4-flash').trim(),
   };
 }
 
-function resolveTranscriptionConfig() {
-  const settings = readStoredTranscriptionSettings();
+function resolveTranscriptionConfig(settings = readStoredTranscriptionSettings()) {
   const environmentWorkspace = String(process.env.DASHSCOPE_WORKSPACE_ID || process.env.DASHSCOPE_WORKSPACE || '').trim();
   const environmentRegion = String(process.env.DASHSCOPE_REGION || '').trim().toLowerCase();
   const region = ['beijing', 'singapore'].includes(environmentRegion)
@@ -3175,6 +3329,7 @@ function resolveTranscriptionConfig() {
     : ['beijing', 'singapore'].includes(settings.region) ? settings.region : 'beijing';
   const workspaceId = (environmentWorkspace || String(settings.workspaceId || '').trim()).slice(0, 128);
   return {
+    enabled: settings.asrEnabled !== false,
     apiKey: decryptStoredApiKey(settings),
     workspaceId: /^[A-Za-z0-9_-]{0,128}$/.test(workspaceId) ? workspaceId : '',
     region,
@@ -3182,16 +3337,18 @@ function resolveTranscriptionConfig() {
 }
 
 function publicTranscriptionConfig() {
-  const config = resolveTranscriptionConfig();
-  const llmConfig = resolveLlmConfig();
   const settings = readStoredTranscriptionSettings();
+  const config = resolveTranscriptionConfig(settings);
+  const llmConfig = resolveLlmConfig(settings);
   return {
+    asrEnabled: config.enabled,
     configured: Boolean(config.apiKey),
     asrNeedsReentry: Boolean(settings.encryptedApiKey && !config.apiKey),
     workspaceId: config.workspaceId,
     region: config.region,
     provider: 'qwen3-asr-flash-realtime',
     secureStorage: safeStorage.isEncryptionAvailable(),
+    llmEnabled: llmConfig.enabled,
     llmConfigured: Boolean(llmConfig.apiKey),
     llmNeedsReentry: Boolean(settings.encryptedLlmApiKey && !llmConfig.apiKey),
     llmBaseUrl: String(settings.llmBaseUrl || 'https://api.deepseek.com'),
@@ -3216,7 +3373,7 @@ function transcriptionEventId() {
 
 function emitTranscription(session, payload) {
   if (session.sender && !session.sender.isDestroyed()) {
-    session.sender.send('transcription:event', payload);
+    session.sender.send('transcription:event', { ...payload, sessionId: session.id });
   }
 }
 
@@ -3231,7 +3388,7 @@ function closeTranscriptionSession(session, result = {}) {
   clearTimeout(session.finishTimer);
   clearTimeout(session.retryTimer);
   clearTimeout(session.heartbeatTimer);
-  if (transcriptionSessions.get(session.senderId) === session) transcriptionSessions.delete(session.senderId);
+  if (transcriptionSessions.get(session.key) === session) transcriptionSessions.delete(session.key);
   session.settleStart?.({ ok: false, error: result.error || 'connection_closed' });
   session.audioQueue = [];
   try { session.socket?.terminate(); } catch (error) {}
@@ -3343,9 +3500,30 @@ function flushTranscriptionAudio(session) {
   }
 }
 
+function openTranscriptionSocket(config) {
+  const headers = {
+    Authorization: `Bearer ${config.apiKey}`,
+    'OpenAI-Beta': 'realtime=v1',
+    'User-Agent': 'DynamicPanel/0.3',
+  };
+  if (config.workspaceId) headers['X-DashScope-WorkSpace'] = config.workspaceId;
+  return new WebSocket(transcriptionUrl(config), { headers });
+}
+
+function sendTranscriptionConfig(socket) {
+  socket.send(JSON.stringify({
+    event_id: transcriptionEventId(), type: 'session.update',
+    session: {
+      input_audio_format: 'pcm', sample_rate: TRANSCRIPTION_SAMPLE_RATE,
+      input_audio_transcription: { language: 'zh' },
+      turn_detection: { type: 'server_vad', threshold: 0, silence_duration_ms: 400 },
+    },
+  }));
+}
+
 function connectTranscriptionSocket(session) {
   if (session.closed) return;
-  const socket = new WebSocket(transcriptionUrl(session.config), { headers: session.headers });
+  const socket = openTranscriptionSocket(session.config);
   session.socket = socket;
   session.completedItems = new Set();
   const active = () => !session.closed && session.socket === socket;
@@ -3355,14 +3533,7 @@ function connectTranscriptionSocket(session) {
   socket.on('open', () => {
     if (!active()) return;
     try {
-      socket.send(JSON.stringify({
-        event_id: transcriptionEventId(), type: 'session.update',
-        session: {
-          input_audio_format: 'pcm', sample_rate: TRANSCRIPTION_SAMPLE_RATE,
-          input_audio_transcription: { language: 'zh' },
-          turn_detection: { type: 'server_vad', threshold: 0, silence_duration_ms: 400 },
-        },
-      }));
+      sendTranscriptionConfig(socket);
     } catch (error) { reconnectTranscription(session, 'configuration_send_failed'); return; }
     let awaitingPong = false;
     socket.on('pong', () => { awaitingPong = false; });
@@ -3386,6 +3557,32 @@ function connectTranscriptionSocket(session) {
 
 ipcMain.handle('transcription:get-config', () => publicTranscriptionConfig());
 
+const activeApiTests = new Set();
+const apiRequests = { asr: new AbortController(), llm: new AbortController() };
+ipcMain.handle('transcription:test-connection', async (event, input) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || !['asr', 'llm'].includes(input?.provider)) {
+    return { ok: false, error: 'denied' };
+  }
+  if (activeApiTests.has(input.provider)) return { ok: false, error: 'busy' };
+  activeApiTests.add(input.provider);
+  try {
+    const settings = readStoredTranscriptionSettings({ migrate: false });
+    if (settings[input.provider + 'Enabled'] === false) return { ok: false, error: 'disabled' };
+    let saved = {};
+    if (!String(input.apiKey || '').trim()) {
+      saved = input.provider === 'asr' ? resolveTranscriptionConfig(settings) : resolveLlmConfig(settings);
+    }
+    return await testApiConnection(input, saved, {
+      signal: apiRequests[input.provider].signal,
+      openSocket: openTranscriptionSocket,
+      sendConfig: sendTranscriptionConfig,
+      validatePublicHttpUrl,
+    });
+  } finally {
+    activeApiTests.delete(input.provider);
+  }
+});
+
 ipcMain.handle('transcription:set-config', (event, payload) => {
   const previous = readStoredTranscriptionSettings();
   const region = payload && payload.region === 'singapore' ? 'singapore' : 'beijing';
@@ -3406,6 +3603,8 @@ ipcMain.handle('transcription:set-config', (event, payload) => {
     return { ok: false, error: 'secure_storage_unavailable' };
   }
   const next = {
+    asrEnabled: typeof payload?.asrEnabled === 'boolean' ? payload.asrEnabled : previous.asrEnabled !== false,
+    llmEnabled: typeof payload?.llmEnabled === 'boolean' ? payload.llmEnabled : previous.llmEnabled !== false,
     region,
     workspaceId,
     encryptedApiKey: apiKey
@@ -3419,32 +3618,44 @@ ipcMain.handle('transcription:set-config', (event, payload) => {
   };
   try {
     fs.writeFileSync(getTranscriptionSettingsPath(), JSON.stringify(next), { mode: 0o600 });
+    for (const provider of ['asr', 'llm']) {
+      if (!next[provider + 'Enabled']) {
+        apiRequests[provider].abort();
+        apiRequests[provider] = new AbortController();
+      }
+    }
+    if (!next.asrEnabled) {
+      for (const session of transcriptionSessions.values()) {
+        closeTranscriptionSession(session, { ok: false, error: 'disabled' });
+      }
+    }
     return { ok: true, ...publicTranscriptionConfig() };
   } catch (error) {
     return { ok: false, error: 'save_failed' };
   }
 });
 
-ipcMain.handle('transcription:start', (event) => {
+ipcMain.handle('transcription:start', (event, id = '') => {
+  if (typeof id !== 'string' || id.length > 128) return { ok: false, error: 'invalid_session' };
   const config = resolveTranscriptionConfig();
+  if (config.enabled === false) return { ok: false, error: 'disabled' };
   if (!config.apiKey) return { ok: false, error: 'not_configured' };
-  const existing = transcriptionSessions.get(event.sender.id);
-  if (existing) closeTranscriptionSession(existing, { ok: false, error: 'replaced' });
+  const key = `${event.sender.id}:${id}`;
+  // 每个窗口只采集一路音频，已发送 finish 的旧会话仍可接收自己的尾句。
+  for (const existing of transcriptionSessions.values()) {
+    if (existing.sender !== event.sender) continue;
+    if (existing.finishResolve && existing.key !== key) continue;
+    closeTranscriptionSession(existing, { ok: false, error: 'replaced' });
+  }
   return new Promise((resolve) => {
-    const headers = {
-      Authorization: `Bearer ${config.apiKey}`,
-      'OpenAI-Beta': 'realtime=v1',
-      'User-Agent': 'DynamicPanel/0.3',
-    };
-    if (config.workspaceId) headers['X-DashScope-WorkSpace'] = config.workspaceId;
     const session = {
-      sender: event.sender, senderId: event.sender.id, config, headers,
+      sender: event.sender, id, key, config,
       socket: null, finalSegments: [], interim: '', ready: false, closed: false,
       startSettled: false, finishResolve: null, connectTimer: null, finishTimer: null,
       retryTimer: null, heartbeatTimer: null, retryCount: 0, lastError: '',
       audioQueue: [], queuedBytes: 0, audioGap: false, completedItems: new Set(),
     };
-    transcriptionSessions.set(event.sender.id, session);
+    transcriptionSessions.set(key, session);
     session.settleStart = (result) => {
       if (session.startSettled) return;
       session.startSettled = true;
@@ -3454,8 +3665,9 @@ ipcMain.handle('transcription:start', (event) => {
   });
 });
 
-ipcMain.on('transcription:audio', (event, bytes) => {
-  const session = transcriptionSessions.get(event.sender.id);
+ipcMain.on('transcription:audio', (event, bytes, id = '') => {
+  if (typeof id !== 'string' || id.length > 128) return;
+  const session = transcriptionSessions.get(`${event.sender.id}:${id}`);
   if (!session || session.closed || session.finishResolve) return;
   const buffer = Buffer.from(bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes || []);
   if (!buffer.length || buffer.length > 512 * 1024) return;
@@ -3472,8 +3684,9 @@ ipcMain.on('transcription:audio', (event, bytes) => {
   flushTranscriptionAudio(session);
 });
 
-ipcMain.handle('transcription:finish', (event) => {
-  const session = transcriptionSessions.get(event.sender.id);
+ipcMain.handle('transcription:finish', (event, id = '') => {
+  if (typeof id !== 'string' || id.length > 128) return { ok: false, error: 'invalid_session' };
+  const session = transcriptionSessions.get(`${event.sender.id}:${id}`);
   if (!session || session.closed) return { ok: false, error: 'not_active', transcript: '' };
   if (session.finishResolve) return { ok: false, error: 'already_finishing', transcript: sessionTranscript(session) };
   return new Promise((resolve) => {
@@ -4017,7 +4230,7 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => {});
 
 // 退出前给渲染层一次机会把「撤销窗口内尚未真正执行的删除」落地（删音频文件、删保险库记录），
-// 否则删了一半就退出：密钥还留在保险库里，录音的音频成了孤儿文件。最多等 0.8 秒。
+// 同时等待已停止录音的转写与保存，正常情况下收到回执即退出。
 let quitFlushStarted = false;
 app.on('before-quit', (event) => {
   const canFlush = mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed();
@@ -4030,7 +4243,7 @@ app.on('before-quit', (event) => {
       finished = true;
       setTimeout(() => app.quit(), 150); // 留给已发出的文件删除落盘
     };
-    const timer = setTimeout(finish, 800);
+    const timer = setTimeout(finish, TRANSCRIPTION_FINISH_TIMEOUT_MS + 3000);
     ipcMain.once('app:flush-done', () => {
       clearTimeout(timer);
       finish();
@@ -4052,6 +4265,8 @@ app.on('will-quit', () => {
   agentUsageMonitor.stop();
   if (islandHoverTimer) clearInterval(islandHoverTimer);
   closeAllTranscriptionSessions();
+  stopShortcutCapture();
+  releaseRecordingShortcut?.();
   globalShortcut.unregisterAll();
   stopClipboardPolling();
 });

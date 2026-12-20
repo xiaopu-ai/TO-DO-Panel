@@ -205,6 +205,7 @@ test('transcription settings fall back to the legacy app directory only when cur
 test('recordingExtension only returns known audio file extensions', () => {
   assert.equal(recordingExtension('audio/webm;codecs=opus'), 'webm');
   assert.equal(recordingExtension('audio/mp4'), 'm4a');
+  assert.equal(recordingExtension('audio/mp4;codecs=mp4a.40.2'), 'm4a');
   assert.equal(recordingExtension('audio/ogg'), 'ogg');
   assert.equal(recordingExtension('application/octet-stream'), 'webm');
 });

@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, ipcMain } = require('electron');
 
 const isolatedUserData = process.env.TODO_TEST_USER_DATA || fs.mkdtempSync(path.join(os.tmpdir(), 'to-do-panel-electron-test-'));
 app.setPath('userData', isolatedUserData);
@@ -20,6 +20,133 @@ function diagnostic(message) {
 process.on('uncaughtException', (error) => { diagnostic(error.stack); app.exit(1); });
 // Windows keeps Chromium's files locked until process exit. The parent test runner
 // cleans up the isolated profile after the child has exited, never in will-quit.
+
+async function checkIslandAlertClicks() {
+  const island = new BrowserWindow({
+    width: 380, height: 102, frame: false, show: false,
+    webPreferences: { preload: path.join(__dirname, '..', 'preload-island.js'), backgroundThrottling: false },
+  });
+  const actions = [];
+  const open = () => actions.push('panel');
+  ipcMain.on('island:open-panel', open);
+  ipcMain.handle('task-notification:activate', (_, id) => { actions.push(id); return true; });
+  try {
+    await island.loadFile(path.join(__dirname, '..', 'renderer', 'island.html'));
+    const page = island.webContents;
+    page.send('island:layout', { mode: 'alert', centerX: 190, menuBarHeight: 38, coreWidth: 200 });
+    for (const [eventId, y] of [['top', 18], ['task', 68]]) {
+      page.send('task-notification:show', { eventId, source: 'codex' });
+      const dismissed = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('提醒未收起 ' + eventId)), 5000);
+        ipcMain.once('task-notification:dismissed', (_, id) => {
+          clearTimeout(timer);
+          resolve(id);
+        });
+      });
+      const click = page.executeJavaScript(`
+        (async () => {
+          await new Promise(requestAnimationFrame);
+          await new Promise(requestAnimationFrame);
+          const target = document.elementFromPoint(190, ${y});
+          target.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 190, clientY: ${y} }));
+        })()
+      `);
+      const [id] = await Promise.all([dismissed, click]);
+      assert.equal(id, eventId);
+    }
+    assert.deepEqual(actions, process.platform === 'win32' ? ['panel'] : ['panel', 'task']);
+
+    const layout = { centerX: 190, menuBarHeight: 38, coreWidth: 200, earWidth: 62, leftEar: true };
+    const leftState = () => page.executeJavaScript(`
+      (() => {
+        const left = document.getElementById('ear-left');
+        return left.hidden ? 'hidden' : left.dataset.state === 'recording'
+          ? getComputedStyle(left.querySelector('.ear-value')).backgroundColor
+          : left.querySelector('.ear-value').textContent;
+      })()
+    `);
+    page.send('island:layout', { ...layout, mode: 'live', recording: true });
+    await new Promise(resolve => setTimeout(resolve, 800));
+    assert.equal(await leftState(), 'rgb(255, 211, 61)', '没有 AI 会话时录音灯仍须常亮');
+    page.send('island:usage', { tools: [{ tool: 'codex', contextPercent: 47 }] });
+    for (const mode of ['peek', 'alert', 'live']) {
+      page.send('island:layout', { ...layout, mode, recording: true });
+      assert.equal(await leftState(), 'rgb(255, 211, 61)');
+    }
+    page.send('island:layout', { ...layout, mode: 'live', recording: false });
+    assert.equal(await leftState(), '47%', '停止录音后应显示当前上下文用量');
+  } finally {
+    ipcMain.removeListener('island:open-panel', open);
+    ipcMain.removeHandler('task-notification:activate');
+    island.destroy();
+  }
+}
+
+// 让上一条的最后一个音频事件晚于下一条启动，并让文件按相反顺序保存。
+async function checkContinuousRecording(page) {
+  const result = await page.executeJavaScript(`
+    (async () => {
+      const original = [window.notchAPI, window.MediaRecorder, navigator.mediaDevices.getUserMedia];
+      const recorders = [], lights = [], tracks = [];
+      const toggle = window.NotchWorkspace.toggleRecordingFromShortcut;
+      let allowFirstSave;
+      const gate = new Promise(resolve => { allowFirstSave = resolve; });
+      const saved = () => JSON.parse(localStorage.getItem('notch-recordings') || '[]');
+      try {
+        window.notchAPI = {
+          ensureMicrophone: async () => true,
+          setRecordingIndicator: value => lights.push(value),
+          readRecording: async () => null,
+          saveRecording: async ({ bytes }) => {
+            const key = new TextDecoder().decode(bytes);
+            if (key === 'A1A2') await gate;
+            return { ok: true, audioPath: key + '.webm', mimeType: 'audio/webm' };
+          },
+        };
+        navigator.mediaDevices.getUserMedia = async () => {
+          const track = { readyState: 'live', addEventListener() {}, stop() { this.readyState = 'ended'; } };
+          tracks.push(track);
+          return { getTracks: () => [track], getAudioTracks: () => [track] };
+        };
+        window.MediaRecorder = class {
+          static isTypeSupported() { return true; }
+          start() { recorders.push(this); queueMicrotask(() => this.onstart()); }
+          emit(text) { this.ondataavailable({ data: new Blob([text], { type: 'audio/webm' }) }); }
+          stop() { this.state = 'inactive'; }
+        };
+        await toggle();
+        const a = recorders[0];
+        a.emit('A1');
+        toggle();
+        await toggle();
+        const b = recorders[1];
+        b.emit('B1');
+        a.emit('A2');
+        a.onstop();
+        a.onerror();
+        const during = [tracks[0].readyState, tracks[1].readyState, lights.at(-1),
+          document.querySelectorAll('.recording-item.is-live').length];
+        toggle();
+        b.emit('B2');
+        b.onstop();
+        const deadline = Date.now() + 2000;
+        while (!saved().length && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+        const early = saved().map(row => row.audioPath);
+        allowFirstSave();
+        await window.NotchWorkspace.flushRecordingSaves();
+        return { during, early, lights, paths: saved().map(row => row.audioPath),
+          selected: document.querySelector('.recording-item.active').dataset.id === saved()[0].id };
+      } finally {
+        allowFirstSave();
+        [window.notchAPI, window.MediaRecorder, navigator.mediaDevices.getUserMedia] = original;
+      }
+    })()
+  `);
+  assert.deepEqual(result, {
+    during: ['ended', 'live', true, 1], early: ['B1B2.webm'], lights: [true, false, true, false],
+    paths: ['B1B2.webm', 'A1A2.webm'], selected: true,
+  });
+}
 
 async function main() {
   diagnostic('Renderer test: waiting for Electron');
@@ -39,6 +166,8 @@ async function main() {
   });
 
   try {
+    // 先保留主窗口，避免销毁灵动岛测试窗口时触发 Electron 自动退出。
+    await checkIslandAlertClicks();
     await window.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
     diagnostic('Renderer test: page loaded');
     const freshProfileClipboardState = await window.webContents.executeJavaScript(`
@@ -397,7 +526,10 @@ async function main() {
         class FakeMediaRecorder {
           static isTypeSupported() { return true; }
           constructor() { this.mimeType = 'audio/webm'; }
-          start() { recorderStarts += 1; }
+          start() {
+            recorderStarts += 1;
+            queueMicrotask(() => this.onstart?.({ target: this }));
+          }
           pause() {}
           resume() {}
           stop() { queueMicrotask(() => this.onstop?.()); }
@@ -425,6 +557,7 @@ async function main() {
             && document.getElementById('home-live-transcript').textContent === '等待确认麦克风权限…'
           ), 'permission pending UI');
           const pending = {
+            indicator: document.getElementById('app').classList.contains('is-recording'),
             permissionRequests,
             streamRequests,
             recorderStarts,
@@ -440,6 +573,7 @@ async function main() {
             && document.querySelectorAll('.recording-item.is-live').length === 1
           ), 'recording start');
           const started = {
+            indicator: document.getElementById('app').classList.contains('is-recording'),
             permissionRequests,
             streamRequests,
             recorderStarts,
@@ -452,6 +586,7 @@ async function main() {
             && document.querySelectorAll('.recording-item.is-live').length === 0
           ), 'recording cleanup');
           const cleaned = {
+            indicator: document.getElementById('app').classList.contains('is-recording'),
             drafts: document.querySelectorAll('.recording-item.is-live').length,
             active: window.NotchWorkspace.isRecordingActive(),
           };
@@ -470,6 +605,7 @@ async function main() {
     `);
     assert.deepEqual(recordingPermissionConcurrency, {
       pending: {
+        indicator: false,
         permissionRequests: 1,
         streamRequests: 0,
         recorderStarts: 0,
@@ -479,6 +615,7 @@ async function main() {
         drafts: 0,
       },
       started: {
+        indicator: true,
         permissionRequests: 1,
         streamRequests: 1,
         recorderStarts: 1,
@@ -486,6 +623,7 @@ async function main() {
         active: true,
       },
       cleaned: {
+        indicator: false,
         drafts: 0,
         active: false,
       },
@@ -1188,6 +1326,7 @@ async function main() {
     assert.equal(autoLayoutMotionAudit.rapidDuplicateGhosts, false, '连续切换必须先清理上一轮 Auto Layout ghost');
     assert.ok(autoLayoutMotionAudit.rapidMaxTileAnimations <= 1, '连续切换不得叠加多轮组件动画');
     assert.equal(autoLayoutMotionAudit.rapidGhostsAfter, 0, '连续切换结束后不得残留 Auto Layout ghost');
+    await checkContinuousRecording(window.webContents);
   } finally {
     if (window.webContents.debugger.isAttached()) window.webContents.debugger.detach();
     window.destroy();

@@ -47,14 +47,23 @@ test('codex session exposes context, quota and run state from the rollout tail',
   assert.equal(running.contextPercent, 25);
   assert.equal(running.project, 'demo');
   assert.equal(running.quota.primary.usedPercent, 14);
+  assert.equal(running.quota.primary.windowMinutes, 300);
   assert.equal(running.quota.primary.resetsAt, NOW + 3600000);
   // 已过重置时间的窗口不能继续显示旧的高水位。
-  assert.deepEqual(running.quota.secondary, { usedPercent: 0, resetsAt: 0, stale: true });
+  assert.deepEqual(running.quota.secondary, { usedPercent: 0, resetsAt: 0, stale: true, windowMinutes: 10080 });
 
   const done = parseCodexSession(lines(codexRows()), { nowMs: NOW });
   assert.equal(done.state, 'done');
   assert.equal(done.completedTurnId, 'turn-1');
   assert.equal(done.title, 'Done.');
+});
+
+test('Codex can report a weekly quota as its only primary window', () => {
+  const primary = { used_percent: 3, window_minutes: 10080, resets_at: NOW / 1000 + 86400 };
+  const row = { type: 'event_msg', payload: { type: 'token_count', rate_limits: { primary, secondary: null } } };
+  const { quota } = parseCodexSession(lines([row]), { nowMs: NOW });
+  assert.deepEqual(quota.primary, { usedPercent: 3, windowMinutes: 10080, resetsAt: NOW + 86400000, stale: false });
+  assert.equal(quota.secondary, null);
 });
 
 test('a truncated first line and junk lines are skipped, not fatal', () => {
@@ -96,9 +105,13 @@ test('claude usage above the standard window is measured against the extended on
 test('quota windows accept seconds, milliseconds and statusline field names', () => {
   assert.equal(normalizeQuotaWindow({ used_percentage: 33.33, resets_at: NOW + 1000 }, NOW).usedPercent, 33.3);
   assert.equal(normalizeQuotaWindow({ used_percent: 250 }, NOW).usedPercent, 100);
+  assert.equal(normalizeQuotaWindow({ used_percent: 42 }, NOW).windowMinutes, 0);
   assert.equal(normalizeQuotaWindow({}, NOW), null);
   const quota = normalizeClaudeStatusline({ rate_limits: { five_hour: { used_percentage: 12, resets_at: NOW / 1000 + 60 } } }, NOW);
   assert.equal(quota.primary.usedPercent, 12);
+  assert.equal(quota.primary.windowMinutes, 300);
+  const weekly = normalizeClaudeStatusline({ rate_limits: { seven_day: { used_percentage: 5 } } }, NOW);
+  assert.equal(weekly.secondary.windowMinutes, 10080);
   assert.equal(quota.secondary, null);
   assert.equal(normalizeClaudeStatusline({ rate_limits: {} }, NOW), null);
   assert.equal(normalizeClaudeStatusline(null, NOW), null);

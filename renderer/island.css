@@ -20,6 +20,7 @@
   --color-ok: #30d978;
   --color-warn: #ff9352;
   --color-danger: #ff5f57;
+  --color-recording: #ffd33d;
   --color-todo: #ff9352;
   --color-focus: #6ea8ff;
   --color-hover: rgba(255, 255, 255, 0.08);
@@ -235,6 +236,22 @@ button {
   color: var(--color-danger);
 }
 
+/* 录音时用黄灯占据左侧百分比的位置，没有 AI 会话也显示。 */
+#ear-left[data-state='recording'] .ear-value {
+  position: absolute;
+  right: 17px;
+  font-size: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-recording);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--color-recording) 55%, transparent);
+}
+
+#ear-left[data-state='recording'] .ear-glyph {
+  margin-right: 24px;
+}
+
 @keyframes ear-breathe {
   from {
     opacity: 1;
@@ -339,7 +356,7 @@ button {
 .peek-meter {
   display: grid;
   height: var(--row-h);
-  grid-template-columns: var(--label-w) minmax(0, 1fr) var(--value-w) var(--note-w);
+  grid-template-columns: minmax(var(--label-w), max-content) minmax(0, 1fr) var(--value-w) var(--note-w);
   align-items: center;
   column-gap: var(--space-4);
   font-size: var(--font-meta);

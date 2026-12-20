@@ -495,7 +495,7 @@ test('settings summary combines safe API status with local device settings', () 
     autoLaunch: true,
     workspacePath: '/Users/test/Panel',
     workspaceLabel: '自定义文件夹',
-    transcription: { label: '已安全保存', state: 'saved' },
+    transcription: { label: '已启用', state: 'enabled' },
     llm: { label: '未配置', state: 'empty' },
   });
   assert.doesNotMatch(JSON.stringify(settingsSummary({
@@ -585,13 +585,26 @@ test('API credential statuses distinguish saved, missing, and legacy keys that n
     llmConfigured: false,
     llmNeedsReentry: true,
   }), {
-    transcription: { label: '已安全保存', state: 'saved' },
+    transcription: { label: '已配置', state: 'saved' },
     llm: { label: '需重新输入', state: 'warning' },
   });
   assert.deepEqual(apiCredentialStatuses({}), {
     transcription: { label: '未配置', state: 'empty' },
     llm: { label: '未配置', state: 'empty' },
   });
+});
+
+test('disabled APIs are distinct from missing credentials and toggle independently', () => {
+  for (const asrEnabled of [true, false]) {
+    for (const llmEnabled of [true, false]) {
+      const transcription = { configured: true, llmConfigured: true, asrEnabled, llmEnabled };
+      const summary = settingsSummary({ transcription });
+      assert.equal(summary.transcription.label, asrEnabled ? '已启用' : '已关闭');
+      assert.equal(summary.llm.label, llmEnabled ? '已启用' : '已关闭');
+      assert.equal(apiCredentialStatuses(transcription).transcription.state, 'saved');
+      assert.equal(apiCredentialStatuses(transcription).llm.state, 'saved');
+    }
+  }
 });
 
 test('home layout swaps complete slot assignments without duplicates', () => {

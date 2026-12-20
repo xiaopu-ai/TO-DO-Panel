@@ -74,7 +74,8 @@ if (document.readyState === 'loading') {
 } else {
   hydratePortableWorkspace();
 }
-window.notchAPI?.onWorkspaceChanged?.(() => {
+window.notchAPI?.onWorkspaceChanged?.(async () => {
+  await window.NotchWorkspace?.flushRecordingSaves?.();
   sessionStorage.removeItem('notch-workspace-hydrated');
   window.notchAPI.saveWorkspaceData(collectLocalStorageSnapshot()).finally(() => location.reload());
 });
@@ -139,8 +140,9 @@ if (statusToastAction) {
 
 window.addEventListener('beforeunload', () => dismissStatusToast(true));
 // 应用退出前主进程会来问一次：把还在撤销窗口内的删除立即执行掉，再回执。
-window.notchAPI?.onFlushPending?.(() => {
+window.notchAPI?.onFlushPending?.(async () => {
   dismissStatusToast(true);
+  await window.NotchWorkspace?.flushRecordingSaves?.();
   window.notchAPI.flushDone();
 });
 
@@ -639,6 +641,7 @@ async function setMode(expanded) {
       }, HEAVY_LOAD_AFTER_OPEN_MS);
     } else {
       const motion = waitForPanelMotion();
+      closeShortcutRecorder();
       syncPanelAccessibility(false);
       // 隐私优先：不要把摄像头释放放在 rAF 之后，隐藏窗口可能暂停动画帧。
       stopMirror();
@@ -682,6 +685,7 @@ notch.addEventListener('keydown', (e) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (shortcutRecorderActive) return;
   const target = event.target instanceof Element ? event.target : null;
   const editable = Boolean(target && target.closest(
     'input, textarea, select, [contenteditable]:not([contenteditable="false"]), audio, video'
@@ -712,6 +716,7 @@ panel.addEventListener('click', (e) => {
 // Escape 不会原生到达页面（被浏览器层吞掉），由主进程 before-input-event 转发
 if (window.notchAPI && typeof window.notchAPI.onEscape === 'function') {
   window.notchAPI.onEscape(() => {
+    if (shortcutRecorderActive) return closeShortcutRecorder();
     // 先关最上层的浮层。此前 Esc 直接落到「失焦 → 收起整个面板」，
     // 浮层本身没关，下次展开时它还开着。
     if (todoEditorContext) {
@@ -741,9 +746,15 @@ if (window.notchAPI && typeof window.notchAPI.onEscape === 'function') {
   });
 }
 
-if (window.notchAPI && typeof window.notchAPI.onToggleShortcut === 'function') {
-  window.notchAPI.onToggleShortcut(() => setMode(!isExpanded));
-}
+window.notchAPI?.onToggleShortcut?.(() => {
+  if (shortcutRecorderActive) return showShortcutConflict();
+  setMode(!isExpanded);
+});
+window.notchAPI?.onToggleRecording?.(() => {
+  if (shortcutRecorderActive && recordingShortcutMode) return;
+  if (shortcutRecorderActive) return showShortcutConflict();
+  window.NotchWorkspace?.toggleRecordingFromShortcut();
+});
 
 // 失焦与点击收起共用同一个状态机，保证退场节奏一致。
 if (window.notchAPI && typeof window.notchAPI.onCollapseRequest === 'function') {
@@ -766,6 +777,9 @@ let layoutMetrics = null;
 function applyLayoutMetrics(metrics) {
   if (!metrics) return;
   layoutMetrics = metrics;
+  if (metrics.notchWidth) {
+    document.documentElement.style.setProperty('--notch-width', `${metrics.notchWidth}px`);
+  }
   if (metrics.stripHeight) {
     document.documentElement.style.setProperty('--notch-h', `${metrics.stripHeight}px`);
   }
@@ -956,9 +970,34 @@ Array.from(document.querySelectorAll('.tab[data-tab]')).forEach((btn) => {
 const shortcutRecorder = document.getElementById('shortcut-recorder');
 const shortcutRecorderValue = document.getElementById('shortcut-recorder-value');
 const shortcutRecorderCancel = document.getElementById('shortcut-recorder-cancel');
+const recordingShortcutClear = document.getElementById('settings-recording-shortcut-clear');
+const shortcutModes = document.getElementById('shortcut-modes');
+let captureMode = '';
+let captureRequest = 0;
 let shortcutRecorderActive = false;
+let recordingShortcutMode = false;
+let savingShortcut = false;
+
+function showShortcutConflict() {
+  shortcutRecorderValue.textContent = '该快捷键已被占用';
+}
+
+function selectRecordingMode(mode) {
+  for (const button of shortcutModes.querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+  }
+}
+
+function stopKeyCapture() {
+  captureRequest++;
+  if (captureMode === 'single' || captureMode === 'double') {
+    window.notchAPI.captureRecordingKey(false).catch(() => {});
+  }
+  captureMode = '';
+}
 
 function closeShortcutRecorder() {
+  stopKeyCapture();
   shortcutRecorderActive = false;
   if (shortcutRecorder) shortcutRecorder.hidden = true;
 }
@@ -969,6 +1008,8 @@ function keyEventToAccelerator(event) {
     ArrowLeft: 'Left', ArrowRight: 'Right', ArrowUp: 'Up', ArrowDown: 'Down',
   };
   let key = keyAliases[event.key] || event.key;
+  // macOS Option 组合可能产生特殊字符，按物理键还原字母与数字。
+  if (event.altKey && /^(Key[A-Z]|Digit[0-9])$/.test(event.code)) key = event.code.slice(-1);
   if (/^[a-z]$/i.test(key)) key = key.toUpperCase();
   if (!/^(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Space|Tab|Escape|Left|Right|Up|Down|Home|End|PageUp|PageDown|Backspace|Delete|Enter)$/.test(key)) return '';
   const parts = [];
@@ -980,41 +1021,128 @@ function keyEventToAccelerator(event) {
   return parts.join('+');
 }
 
-shortcutRecorder?.addEventListener('keydown', async (event) => {
+shortcutRecorder?.addEventListener('keydown', (event) => {
   if (!shortcutRecorderActive) return;
   // Tab 留给焦点移动，否则「取消」按钮用键盘到不了。
-  if (event.key === 'Tab') return;
+  if (event.key === 'Tab' || (event.target.tagName === 'BUTTON' && ['Enter', ' '].includes(event.key)
+      && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey)) return;
   event.preventDefault();
   event.stopPropagation();
   if (event.key === 'Escape') {
     closeShortcutRecorder();
     return;
   }
+  if (event.repeat || savingShortcut) return;
+  if (!shortcutModes.hidden) {
+    if (captureMode === 'single' || captureMode === 'double') {
+      if (event.key === 'Fn') return; // 由原生监听确认 Fn 单独按下并松开。
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) {
+        shortcutRecorderValue.textContent = '请单独按 Fn 或 F1–F24';
+        return;
+      }
+      captureSingleKey(event.key);
+      return;
+    }
+    if (!captureMode) {
+      captureMode = 'combination';
+      selectRecordingMode(captureMode);
+    }
+    if (['Meta', 'Control', 'Alt', 'Shift'].includes(event.key)) {
+      shortcutRecorderValue.textContent = [event.ctrlKey && '⌃', event.altKey && '⌥', event.shiftKey && '⇧', event.metaKey && '⌘'].filter(Boolean).join(' ') + ' …';
+      return;
+    }
+  }
   const accelerator = keyEventToAccelerator(event);
   if (!accelerator) {
     if (shortcutRecorderValue) shortcutRecorderValue.textContent = '请按下完整按键组合';
+    return;
+  }
+  if (recordingShortcutMode && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    shortcutRecorderValue.textContent = '请使用组合键';
     return;
   }
   if (accelerator !== 'Space' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
     if (shortcutRecorderValue) shortcutRecorderValue.textContent = '单键仅支持空格';
     return;
   }
-  if (shortcutRecorderValue) shortcutRecorderValue.textContent = accelerator;
-  const result = await window.notchAPI?.setPanelShortcut?.(accelerator).catch(() => ({ ok: false }));
-  if (!result?.ok) {
-    if (shortcutRecorderValue) shortcutRecorderValue.textContent = result?.error === 'occupied' ? '该快捷键已被占用' : '无法使用该快捷键';
-    return;
-  }
-  showStatusToast(`快捷键已设为 ${accelerator}`);
-  setTimeout(closeShortcutRecorder, 420);
+  saveShortcut(accelerator);
 });
 
+function captureSingleKey(key) {
+  if (!shortcutRecorderActive || savingShortcut || !['single', 'double'].includes(captureMode)) return;
+  const tap = window.NotchPlatform.recordingTap(key);
+  if (!tap || tap.double) {
+    shortcutRecorderValue.textContent = key ? '请单独按 Fn 或 F1–F24' : 'Fn 监听已断开，请重试';
+    return;
+  }
+  const double = captureMode === 'double';
+  saveShortcut(double ? 'Double' + key : key, key + (double ? ' 双击' : ' 单击'));
+}
+window.notchAPI?.onCapturedKey?.(captureSingleKey);
+
+shortcutModes.addEventListener('click', async event => {
+  const button = event.target.closest('button[data-mode]');
+  if (!button || !recordingShortcutMode || shortcutModes.hidden || savingShortcut) return;
+  stopKeyCapture();
+  captureMode = button.dataset.mode;
+  selectRecordingMode(captureMode);
+  shortcutRecorder.focus({ preventScroll: true });
+  if (captureMode === 'combination') {
+    shortcutRecorderValue.textContent = '请按下组合键…';
+    return;
+  }
+  const request = captureRequest;
+  shortcutRecorderValue.textContent = '正在准备…';
+  const result = await window.notchAPI.captureRecordingKey(true).catch(() => null);
+  if (request !== captureRequest || savingShortcut) return;
+  shortcutRecorderValue.textContent = result?.ok ? '请按一次 Fn 或 F1–F24'
+    : result?.error === 'input_permission' ? 'Fn 需输入监控权限，可按 F1–F24' : 'Fn 不可用，可按 F1–F24';
+});
+
+async function saveShortcut(accelerator, label = accelerator) {
+  if (!shortcutRecorderActive || savingShortcut) return;
+  shortcutRecorderValue.textContent = label;
+  const save = recordingShortcutMode ? window.notchAPI?.setRecordingShortcut : window.notchAPI?.setPanelShortcut;
+  savingShortcut = true;
+  const result = await save?.(accelerator).catch(() => ({ ok: false }));
+  savingShortcut = false;
+  if (!shortcutRecorderActive) return;
+  if (!result?.ok) {
+    if (result?.error === 'occupied') return showShortcutConflict();
+    const errors = {
+      permission: '请先授权麦克风',
+      input_permission: '请先授权输入监控',
+      fn_unavailable: 'Fn 监听启动失败',
+    };
+    shortcutRecorderValue.textContent = !accelerator ? '清除失败，请重试' : errors[result?.error] || '无法使用该快捷键';
+    return;
+  }
+  showStatusToast(accelerator ? `${recordingShortcutMode ? '录音' : '唤出'}快捷键已设为 ${label}` : '录音快捷键已清除');
+  closeShortcutRecorder();
+}
+
 shortcutRecorderCancel?.addEventListener('click', closeShortcutRecorder);
-function openShortcutRecorder() {
+recordingShortcutClear.addEventListener('click', () => {
+  if (recordingShortcutMode && !recordingShortcutClear.hidden) saveShortcut('', '正在清除…');
+});
+function openShortcutRecorder(event) {
+  if (savingShortcut) return;
+  recordingShortcutMode = event?.detail?.mode === 'recording';
+  recordingShortcutClear.hidden = !recordingShortcutMode || !event.detail.shortcut;
+  shortcutModes.hidden = !recordingShortcutMode || window.notchAPI?.platform !== 'darwin';
+  stopKeyCapture();
+  if (!shortcutModes.hidden) {
+    const tap = window.NotchPlatform.recordingTap(event.detail.shortcut);
+    selectRecordingMode(tap ? (tap.double ? 'double' : 'single') : event.detail.shortcut ? 'combination' : '');
+  }
+  shortcutRecorder.querySelector('span').textContent = recordingShortcutMode ? '设置录音快捷键' : '按下新的唤出快捷键';
+  shortcutRecorder.querySelector('small').textContent = recordingShortcutMode
+    ? '按下含 Command、Ctrl 或 Alt 的组合键，首次设置需授权麦克风'
+    : '可直接使用空格；其他按键建议搭配 ⌘ / ⌥ / ⌃ / ⇧';
   if (!isExpanded) setMode(true);
   shortcutRecorderActive = true;
   shortcutRecorder.hidden = false;
-  shortcutRecorderValue.textContent = '等待输入…';
+  shortcutRecorderValue.textContent = shortcutModes.hidden ? '等待输入…' : '选择录入方式';
   requestAnimationFrame(() => shortcutRecorder.focus({ preventScroll: true }));
 }
 window.notchAPI?.onRecordShortcut?.(openShortcutRecorder);
