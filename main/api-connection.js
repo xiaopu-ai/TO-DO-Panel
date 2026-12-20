@@ -18,14 +18,17 @@ function failure(status, error) {
 }
 
 // 独立会话只确认服务接受配置，不接入录音流，也不走录音的重连逻辑。
-function testTranscription(config, openSocket, sendConfig) {
+function testTranscription(config, openSocket, sendConfig, signal) {
   return new Promise((resolve) => {
     const socket = openSocket(config);
     let settled = false;
     const timer = setTimeout(() => finish('timeout'), TIMEOUT_MS);
+    const cancel = () => finish('disabled');
+    signal?.addEventListener('abort', cancel, { once: true });
     function finish(error) {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', cancel);
       clearTimeout(timer);
       resolve(error ? { ok: false, error } : { ok: true });
       socket.terminate();
@@ -48,10 +51,11 @@ function testTranscription(config, openSocket, sendConfig) {
   });
 }
 
-async function testNaming(config, validatePublicHttpUrl, request = fetch) {
+async function testNaming(config, validatePublicHttpUrl, request = fetch, signal) {
   const controller = new AbortController();
+  const requestSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
   const timeout = new Promise((resolve) => {
-    controller.signal.onabort = () => resolve({ ok: false, error: 'timeout' });
+    requestSignal.onabort = () => resolve({ ok: false, error: signal?.aborted ? 'disabled' : 'timeout' });
   });
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   async function run() {
@@ -59,9 +63,9 @@ async function testNaming(config, validatePublicHttpUrl, request = fetch) {
       ? config.baseUrl : config.baseUrl + '/chat/completions';
     const url = await validatePublicHttpUrl(endpoint);
     if (!url) return { ok: false, error: 'endpoint' };
-    controller.signal.throwIfAborted();
+    requestSignal.throwIfAborted();
     const response = await request(url, {
-      method: 'POST', redirect: 'manual', signal: controller.signal,
+      method: 'POST', redirect: 'manual', signal: requestSignal,
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey },
       body: JSON.stringify({
         model: config.model, max_tokens: 32, temperature: 0.1,
@@ -78,6 +82,7 @@ async function testNaming(config, validatePublicHttpUrl, request = fetch) {
   try {
     return await Promise.race([run(), timeout]);
   } finally {
+    requestSignal.onabort = null;
     clearTimeout(timer);
   }
 }
@@ -93,7 +98,7 @@ async function testApiConnection(input, saved, services) {
       if (!['beijing', 'singapore'].includes(region) || !/^[A-Za-z0-9_-]{0,128}$/.test(workspaceId)) {
         return { ok: false, error: 'workspace' };
       }
-      return await testTranscription({ apiKey, region, workspaceId }, services.openSocket, services.sendConfig);
+      return await testTranscription({ apiKey, region, workspaceId }, services.openSocket, services.sendConfig, services.signal);
     }
     if (input.provider !== 'llm') return { ok: false, error: 'service' };
     const model = String(input.model ?? saved.model ?? '').trim();
@@ -104,7 +109,7 @@ async function testApiConnection(input, saved, services) {
     }
     if (!key && url.origin !== URL.parse(saved.baseUrl)?.origin) return { ok: false, error: 'new_origin' };
     const baseUrl = url.href.replace(/\/$/, '');
-    return await testNaming({ apiKey, baseUrl, model }, services.validatePublicHttpUrl, services.request);
+    return await testNaming({ apiKey, baseUrl, model }, services.validatePublicHttpUrl, services.request, services.signal);
   } catch {
     return { ok: false, error: 'network' };
   }

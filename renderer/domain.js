@@ -499,7 +499,7 @@
   function apiCredentialStatuses(config) {
     const value = config && typeof config === 'object' ? config : {};
     const status = (configured, needsReentry) => {
-      if (configured) return { label: '已安全保存', state: 'saved' };
+      if (configured) return { label: '已配置', state: 'saved' };
       if (needsReentry) return { label: '需重新输入', state: 'warning' };
       return { label: '未配置', state: 'empty' };
     };
@@ -509,18 +509,28 @@
     };
   }
 
+  function apiSwitchStatus(enabled) {
+    return enabled
+      ? { label: '已启用', state: 'enabled' }
+      : { label: '已关闭', state: 'disabled' };
+  }
+
   function settingsSummary(input = {}) {
     const appSettings = input.appSettings && typeof input.appSettings === 'object' ? input.appSettings : {};
     const workspace = input.workspace && typeof input.workspace === 'object' ? input.workspace : {};
     const statuses = apiCredentialStatuses(input.transcription);
+    const summary = (enabled, credential) => {
+      if (enabled === false) return apiSwitchStatus(false);
+      return credential.state === 'saved' ? apiSwitchStatus(true) : credential;
+    };
     return {
       shortcut: String(appSettings.shortcut || 'Space'),
       defaultTab: String(appSettings.defaultTab || 'home'),
       autoLaunch: appSettings.autoLaunch === true,
       workspacePath: String(workspace.path || ''),
       workspaceLabel: workspace.portable ? '自定义文件夹' : '默认文件夹',
-      transcription: statuses.transcription,
-      llm: statuses.llm,
+      transcription: summary(input.transcription?.asrEnabled, statuses.transcription),
+      llm: summary(input.transcription?.llmEnabled, statuses.llm),
     };
   }
 
@@ -1125,6 +1135,7 @@
     updateNoteTitle,
     applyGeneratedNoteTitle,
     apiCredentialStatuses,
+    apiSwitchStatus,
     settingsSummary,
     currentMonthDeadline,
     calendarDeadline,

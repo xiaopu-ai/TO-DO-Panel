@@ -707,6 +707,7 @@ body {
 }
 
 .note-input,
+.transcription-settings-card,
 .settings-page,
 .settings-column-primary,
 .settings-feature-grid,
@@ -1692,12 +1693,14 @@ body {
 .api-field-heading label { color: var(--text-2); font-size: var(--fs-caption); }
 .api-field-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); }
 .api-field-heading small {
+  margin-left: auto;
   flex: 0 0 auto;
   color: var(--text-4);
   font-size: var(--fs-micro);
 }
-.api-field-heading small[data-state='saved'] { color: #65d9a1; }
-.api-field-heading small[data-state='warning'] { color: #ffba5c; }
+.api-field-heading small[data-state='enabled'] { color: #65d9a1; }
+.api-field-heading small[data-state='disabled'] { color: var(--text-3); }
+.api-switch { position: relative; display: flex; cursor: pointer; }
 .api-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); }
 .api-key-row input { min-width: 0; }
 .api-key-row button { min-width: 88px; }
@@ -1716,7 +1719,7 @@ body {
   cursor: pointer;
 }
 .api-key-help:hover { color: var(--text-1); }
-.transcription-field input,
+.transcription-field input:not([type="checkbox"]),
 .transcription-field select {
   width: 100%;
   height: 36px;
@@ -1729,7 +1732,7 @@ body {
   font: var(--fs-small) var(--font);
 }
 
-.transcription-field input:focus,
+.transcription-field input:not([type="checkbox"]):focus,
 .transcription-field select:focus { border-color: var(--focus-ring); }
 .transcription-fields-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: var(--s-3); margin-top: var(--s-3); }
 .transcription-settings-note { margin: var(--s-3) 0 0; color: var(--text-3); font-size: var(--fs-caption); line-height: 1.5; }
@@ -3135,7 +3138,7 @@ body {
 .settings-status-list > div { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 11px; border-radius: 12px; background: rgba(255,255,255,.04); }
 .settings-status-list span { overflow: hidden; color: var(--text-2); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .settings-status-list small { flex: 0 0 auto; color: var(--text-4); font-size: 10px; }
-.settings-status-list small[data-state='saved'] { color: #65d9a1; }
+.settings-status-list small[data-state='enabled'] { color: #65d9a1; }
 .settings-status-list small[data-state='warning'] { color: #ffb16d; }
 
 .settings-features-card { display: flex; flex-direction: column; }
@@ -3145,16 +3148,22 @@ body {
 .settings-feature-grid label > span { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .settings-feature-grid b { color: var(--text-2); font-size: 11px; font-weight: 600; }
 .settings-feature-grid small { color: var(--text-4); font-size: 10px; }
+.api-switch input,
 .settings-feature-grid input,
 .settings-auto-launch-row input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.api-switch i,
 .settings-feature-grid i,
 .settings-auto-launch-row > i { position: relative; flex: 0 0 32px; width: 32px; height: 18px; border-radius: var(--r-pill); background: rgba(255,255,255,.1); box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); transition: background var(--d-fast) var(--ease), box-shadow var(--d-fast) var(--ease); }
+.api-switch i::after,
 .settings-feature-grid i::after,
 .settings-auto-launch-row > i::after { content: ''; position: absolute; left: 3px; top: 3px; width: 12px; height: 12px; border-radius: 50%; background: #8c8c91; transition: transform var(--d-fast) var(--ease-spring), background var(--d-fast) var(--ease); }
+.api-switch input:checked + i,
 .settings-feature-grid input:checked + i,
 .settings-auto-launch-row input:checked + i { background: rgba(67,140,255,.42); box-shadow: inset 0 0 0 1px rgba(115,166,255,.44), 0 0 16px rgba(67,140,255,.12); }
+.api-switch input:checked + i::after,
 .settings-feature-grid input:checked + i::after,
 .settings-auto-launch-row input:checked + i::after { transform: translateX(14px); background: #f5f7ff; }
+.api-switch input:focus-visible + i,
 .settings-feature-grid input:focus-visible + i,
 .settings-auto-launch-row input:focus-visible + i { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .settings-feature-grid input:disabled + i,
@@ -3204,7 +3213,7 @@ body {
 
 /* 配置面板与录音列表修正 */
 .transcription-settings-card { width: min(620px, calc(100% - 48px)); max-height: calc(100% - 36px); overflow-y: auto; }
-.api-settings-divider { display: flex; align-items: baseline; justify-content: space-between; margin: 17px 0 12px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,.07); }
+.api-settings-divider { display: flex; align-items: baseline; justify-content: space-between; margin: var(--s-3) 0; padding-top: var(--s-2); border-top: 1px solid rgba(255,255,255,.07); }
 .api-settings-divider span { color: var(--text-1); font-size: 12px; font-weight: 620; }
 .api-settings-divider small { color: var(--text-4); font: 9px var(--font-mono); }
 .transcription-fields-row.llm-fields-row { grid-template-columns: minmax(0, 1fr) 180px; }

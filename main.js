@@ -2395,18 +2395,19 @@ async function fetchFaviconDataUrl(pageUrl, html) {
 
 async function enrichLinkMetadata(url, title) {
   const config = resolveLlmConfig();
-  if (!config.apiKey || !config.model) return { title, category: '' };
+  if (!config.enabled || !config.apiKey || !config.model) return { title, category: '' };
+  const { signal } = apiRequests.llm;
   const endpoint = config.baseUrl.endsWith('/chat/completions')
     ? config.baseUrl
     : `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const safeEndpoint = await validatePublicHttpUrl(endpoint);
-  if (!safeEndpoint) return { title, category: '' };
+  if (!safeEndpoint || signal.aborted) return { title, category: '' };
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), LINK_FETCH_TIMEOUT_MS);
   try {
     const response = await fetch(safeEndpoint, {
       method: 'POST',
-      signal: controller.signal,
+      signal: AbortSignal.any([signal, controller.signal]),
       headers: {
         Authorization: `Bearer ${config.apiKey}`,
         'Content-Type': 'application/json',
@@ -2504,6 +2505,8 @@ ipcMain.handle('links:inspect', (event, url) => inspectLink(url));
 
 ipcMain.handle('smart:organize-material', async (event, payload) => {
   const config = resolveLlmConfig();
+  if (!config.enabled) return { ok: false, error: 'disabled' };
+  const { signal } = apiRequests.llm;
   const kind = payload && payload.kind === 'note' ? 'note' : 'material';
   const transcript = String(payload && payload.text || '').trim().slice(0, 8000);
   if (!transcript) return { ok: false, error: 'empty_text' };
@@ -2512,13 +2515,14 @@ ipcMain.handle('smart:organize-material', async (event, payload) => {
     ? config.baseUrl
     : `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const safeEndpoint = await validatePublicHttpUrl(endpoint);
+  if (signal.aborted) return { ok: false, error: 'disabled' };
   if (!safeEndpoint) return { ok: false, error: 'invalid_endpoint' };
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 9000);
   try {
     const response = await fetch(safeEndpoint, {
       method: 'POST',
-      signal: controller.signal,
+      signal: AbortSignal.any([signal, controller.signal]),
       headers: { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: config.model,
@@ -3295,6 +3299,7 @@ function decryptStoredSecret(value) {
 
 function resolveLlmConfig(settings = readStoredTranscriptionSettings()) {
   return {
+    enabled: settings.llmEnabled !== false,
     apiKey: String(process.env.NOTCH_LLM_API_KEY || decryptStoredSecret(settings.encryptedLlmApiKey)).trim(),
     baseUrl: String(settings.llmBaseUrl || 'https://api.deepseek.com').trim(),
     model: String(settings.llmModel || 'deepseek-v4-flash').trim(),
@@ -3309,6 +3314,7 @@ function resolveTranscriptionConfig(settings = readStoredTranscriptionSettings()
     : ['beijing', 'singapore'].includes(settings.region) ? settings.region : 'beijing';
   const workspaceId = (environmentWorkspace || String(settings.workspaceId || '').trim()).slice(0, 128);
   return {
+    enabled: settings.asrEnabled !== false,
     apiKey: decryptStoredApiKey(settings),
     workspaceId: /^[A-Za-z0-9_-]{0,128}$/.test(workspaceId) ? workspaceId : '',
     region,
@@ -3316,16 +3322,18 @@ function resolveTranscriptionConfig(settings = readStoredTranscriptionSettings()
 }
 
 function publicTranscriptionConfig() {
-  const config = resolveTranscriptionConfig();
-  const llmConfig = resolveLlmConfig();
   const settings = readStoredTranscriptionSettings();
+  const config = resolveTranscriptionConfig(settings);
+  const llmConfig = resolveLlmConfig(settings);
   return {
+    asrEnabled: config.enabled,
     configured: Boolean(config.apiKey),
     asrNeedsReentry: Boolean(settings.encryptedApiKey && !config.apiKey),
     workspaceId: config.workspaceId,
     region: config.region,
     provider: 'qwen3-asr-flash-realtime',
     secureStorage: safeStorage.isEncryptionAvailable(),
+    llmEnabled: llmConfig.enabled,
     llmConfigured: Boolean(llmConfig.apiKey),
     llmNeedsReentry: Boolean(settings.encryptedLlmApiKey && !llmConfig.apiKey),
     llmBaseUrl: String(settings.llmBaseUrl || 'https://api.deepseek.com'),
@@ -3535,6 +3543,7 @@ function connectTranscriptionSocket(session) {
 ipcMain.handle('transcription:get-config', () => publicTranscriptionConfig());
 
 const activeApiTests = new Set();
+const apiRequests = { asr: new AbortController(), llm: new AbortController() };
 ipcMain.handle('transcription:test-connection', async (event, input) => {
   if (!mainWindow || event.sender !== mainWindow.webContents || !['asr', 'llm'].includes(input?.provider)) {
     return { ok: false, error: 'denied' };
@@ -3542,12 +3551,14 @@ ipcMain.handle('transcription:test-connection', async (event, input) => {
   if (activeApiTests.has(input.provider)) return { ok: false, error: 'busy' };
   activeApiTests.add(input.provider);
   try {
+    const settings = readStoredTranscriptionSettings({ migrate: false });
+    if (settings[input.provider + 'Enabled'] === false) return { ok: false, error: 'disabled' };
     let saved = {};
     if (!String(input.apiKey || '').trim()) {
-      const settings = readStoredTranscriptionSettings({ migrate: false });
       saved = input.provider === 'asr' ? resolveTranscriptionConfig(settings) : resolveLlmConfig(settings);
     }
     return await testApiConnection(input, saved, {
+      signal: apiRequests[input.provider].signal,
       openSocket: openTranscriptionSocket,
       sendConfig: sendTranscriptionConfig,
       validatePublicHttpUrl,
@@ -3577,6 +3588,8 @@ ipcMain.handle('transcription:set-config', (event, payload) => {
     return { ok: false, error: 'secure_storage_unavailable' };
   }
   const next = {
+    asrEnabled: typeof payload?.asrEnabled === 'boolean' ? payload.asrEnabled : previous.asrEnabled !== false,
+    llmEnabled: typeof payload?.llmEnabled === 'boolean' ? payload.llmEnabled : previous.llmEnabled !== false,
     region,
     workspaceId,
     encryptedApiKey: apiKey
@@ -3590,6 +3603,17 @@ ipcMain.handle('transcription:set-config', (event, payload) => {
   };
   try {
     fs.writeFileSync(getTranscriptionSettingsPath(), JSON.stringify(next), { mode: 0o600 });
+    for (const provider of ['asr', 'llm']) {
+      if (!next[provider + 'Enabled']) {
+        apiRequests[provider].abort();
+        apiRequests[provider] = new AbortController();
+      }
+    }
+    if (!next.asrEnabled) {
+      for (const session of transcriptionSessions.values()) {
+        closeTranscriptionSession(session, { ok: false, error: 'disabled' });
+      }
+    }
     return { ok: true, ...publicTranscriptionConfig() };
   } catch (error) {
     return { ok: false, error: 'save_failed' };
@@ -3598,6 +3622,7 @@ ipcMain.handle('transcription:set-config', (event, payload) => {
 
 ipcMain.handle('transcription:start', (event) => {
   const config = resolveTranscriptionConfig();
+  if (config.enabled === false) return { ok: false, error: 'disabled' };
   if (!config.apiKey) return { ok: false, error: 'not_configured' };
   const existing = transcriptionSessions.get(event.sender.id);
   if (existing) closeTranscriptionSession(existing, { ok: false, error: 'replaced' });
