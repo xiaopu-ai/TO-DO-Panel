@@ -1692,6 +1692,14 @@ body {
 }
 .api-field-heading small[data-state='saved'] { color: #65d9a1; }
 .api-field-heading small[data-state='warning'] { color: #ffba5c; }
+.api-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); }
+.api-key-row input { min-width: 0; }
+.api-key-row button { min-width: 88px; }
+.api-key-row button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.api-test-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; column-gap: var(--s-2); }
+.api-test-result { color: var(--text-3); font-size: var(--fs-caption); }
+.api-test-result[data-state='success'] { color: var(--accent-green); }
+.api-test-result[data-state='error'] { color: var(--p0); }
 .api-key-help {
   align-self: flex-start;
   padding: 0;
@@ -3671,11 +3679,11 @@ body {
   border-radius: var(--r-list-item);
 }
 .todo-date-popover .todo-editor-card,
-.shortcut-recorder,
-.transcription-settings-card {
+.shortcut-recorder {
   border-radius: var(--r-popover);
   overflow: hidden;
 }
+.transcription-settings-card { border-radius: var(--r-popover); color-scheme: dark; }
 .note-body {
   border-radius: calc(var(--r-tile) - 5px);
   overflow: hidden;

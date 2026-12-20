@@ -940,7 +940,69 @@
     }
   }
 
+  const connectionErrors = {
+    missing_key: '请先输入 API Key',
+    workspace: '请检查地域和 Workspace ID',
+    missing_model: '请填写模型名称',
+    url: '请填写有效的 HTTPS Base URL',
+    endpoint: '服务地址不可达，请检查公网域名',
+    new_origin: '服务地址已更换，请重新输入 API Key',
+    auth: '密钥无效，请检查 API Key',
+    denied: '无访问权限，请检查服务授权',
+    quota: '余额不足或额度已耗尽',
+    rate: '请求过于频繁，请稍后重试',
+    model: '模型不可用，请检查模型名称或权限',
+    not_found: '接口或模型不存在，请检查配置',
+    timeout: '连接超时，请检查网络后重试',
+    response: '已收到响应，但返回格式不符合要求',
+    network: '连接失败，请检查网络或服务地址',
+    busy: '正在测试，请稍后重试',
+  };
+
+  function bindConnectionTest(provider, fields, readInput) {
+    const button = document.getElementById(provider + '-test');
+    const result = document.getElementById(provider + '-test-result');
+    const hint = result.textContent;
+    let revision = 0;
+    function reset() {
+      revision++;
+      result.textContent = hint;
+      delete result.dataset.state;
+    }
+    for (const field of fields) field.addEventListener('input', reset);
+    button.addEventListener('click', async () => {
+      if (button.disabled) return;
+      const current = ++revision;
+      button.disabled = true;
+      button.textContent = '测试中…';
+      result.textContent = '';
+      delete result.dataset.state;
+      let reply;
+      try {
+        reply = await window.notchAPI.testApiConnection({ provider, ...readInput() });
+      } catch {
+        reply = { ok: false, error: 'network' };
+      } finally {
+        button.disabled = false;
+        button.textContent = '测试连接';
+      }
+      if (revision !== current) return;
+      result.dataset.state = reply?.ok ? 'success' : 'error';
+      result.textContent = reply?.ok ? '连接成功' : connectionErrors[reply?.error] || '测试失败，请检查配置或稍后重试';
+    });
+    return reset;
+  }
+
+  const resetAsrTest = bindConnectionTest('asr', [transcriptionApiKey, transcriptionRegion, transcriptionWorkspace], () => ({
+    apiKey: transcriptionApiKey.value, region: transcriptionRegion.value, workspaceId: transcriptionWorkspace.value,
+  }));
+  const resetLlmTest = bindConnectionTest('llm', [llmApiKey, llmBaseUrl, llmModel], () => ({
+    apiKey: llmApiKey.value, baseUrl: llmBaseUrl.value, model: llmModel.value,
+  }));
+
   function updateTranscriptionConfigUi() {
+    resetAsrTest();
+    resetLlmTest();
     const statuses = Domain.apiCredentialStatuses(transcriptionConfig);
     if (transcriptionApiStatus) {
       transcriptionApiStatus.textContent = statuses.transcription.label;
@@ -1082,6 +1144,10 @@
   function closeTranscriptionSettings() {
     if (!transcriptionSettingsBackdrop || transcriptionSettingsBackdrop.hidden) return;
     transcriptionSettingsBackdrop.hidden = true;
+    transcriptionApiKey.value = '';
+    llmApiKey.value = '';
+    resetAsrTest();
+    resetLlmTest();
     // 把焦点还给打开它的控件，键盘用户不会被丢回页面开头。
     if (transcriptionSettingsOpener && transcriptionSettingsOpener.isConnected) transcriptionSettingsOpener.focus();
     transcriptionSettingsOpener = null;

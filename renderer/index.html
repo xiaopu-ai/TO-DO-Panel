@@ -529,8 +529,14 @@
                 <label for="transcription-api-key">通义百炼实时转写 API Key</label>
                 <small id="transcription-api-status" data-state="empty">未配置</small>
               </div>
-              <input id="transcription-api-key" type="password" placeholder="sk-…（已配置时留空即可）" autocomplete="off" spellcheck="false" />
-              <button class="api-key-help" id="transcription-api-help" type="button">前往阿里云百炼创建或管理 API Key <span aria-hidden="true">↗</span></button>
+              <div class="api-key-row">
+                <input id="transcription-api-key" type="password" placeholder="已配置时留空即可" autocomplete="off" spellcheck="false" />
+                <button class="workspace-button" id="asr-test" type="button" aria-label="测试连接 · 通义百炼" aria-describedby="asr-test-result">测试连接</button>
+              </div>
+              <div class="api-test-row">
+                <button class="api-key-help" id="transcription-api-help" type="button">管理百炼 API Key <span aria-hidden="true">↗</span></button>
+                <span class="api-test-result" id="asr-test-result" role="status"></span>
+              </div>
             </div>
             <div class="transcription-fields-row">
               <label class="transcription-field">
@@ -551,8 +557,14 @@
                 <label for="llm-api-key">DeepSeek API Key</label>
                 <small id="llm-api-status" data-state="empty">未配置</small>
               </div>
-              <input id="llm-api-key" type="password" placeholder="已配置时留空即可" autocomplete="off" spellcheck="false" />
-              <button class="api-key-help" id="llm-api-help" type="button">前往 DeepSeek 创建或管理 API Key <span aria-hidden="true">↗</span></button>
+              <div class="api-key-row">
+                <input id="llm-api-key" type="password" placeholder="已配置时留空即可" autocomplete="off" spellcheck="false" />
+                <button class="workspace-button" id="llm-test" type="button" aria-label="测试连接 · 智能命名" aria-describedby="llm-test-result">测试连接</button>
+              </div>
+              <div class="api-test-row">
+                <button class="api-key-help" id="llm-api-help" type="button">管理 DeepSeek API Key <span aria-hidden="true">↗</span></button>
+                <span class="api-test-result" id="llm-test-result" role="status">测试会发送一条短请求，可能产生少量费用</span>
+              </div>
             </div>
             <div class="transcription-fields-row llm-fields-row">
               <label class="transcription-field">

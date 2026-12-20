@@ -59,6 +59,7 @@ const {
   createForegroundMediaPermissionCoordinator,
 } = require('./main-services');
 const { createAgentUsageMonitor } = require('./main/agent-usage');
+const { testApiConnection } = require('./main/api-connection');
 const { createNotchGeometry } = require('./main/notch-geometry');
 const { createMusicPlayers, normalizeMusicPreference } = require('./main/music-players');
 const {
@@ -3117,7 +3118,7 @@ function getTranscriptionSettingsPath() {
   return path.join(app.getPath('userData'), TRANSCRIPTION_SETTINGS_FILE);
 }
 
-function readStoredTranscriptionSettings() {
+function readStoredTranscriptionSettings({ migrate = true } = {}) {
   const currentPath = getTranscriptionSettingsPath();
   const legacyPath = path.join(app.getPath('appData'), 'notch-todo', TRANSCRIPTION_SETTINGS_FILE);
   const readSettings = (settingsPath) => {
@@ -3131,7 +3132,7 @@ function readStoredTranscriptionSettings() {
   const current = readSettings(currentPath);
   const legacy = currentPath === legacyPath ? {} : readSettings(legacyPath);
   const selected = selectTranscriptionSettings(current, legacy);
-  if (!Object.keys(current).length && Object.keys(selected).length && currentPath !== legacyPath) {
+  if (migrate && !Object.keys(current).length && Object.keys(selected).length && currentPath !== legacyPath) {
     try {
       fs.mkdirSync(path.dirname(currentPath), { recursive: true });
       fs.writeFileSync(currentPath, JSON.stringify(selected), { mode: 0o600 });
@@ -3157,8 +3158,7 @@ function decryptStoredSecret(value) {
   }
 }
 
-function resolveLlmConfig() {
-  const settings = readStoredTranscriptionSettings();
+function resolveLlmConfig(settings = readStoredTranscriptionSettings()) {
   return {
     apiKey: String(process.env.NOTCH_LLM_API_KEY || decryptStoredSecret(settings.encryptedLlmApiKey)).trim(),
     baseUrl: String(settings.llmBaseUrl || 'https://api.deepseek.com').trim(),
@@ -3166,8 +3166,7 @@ function resolveLlmConfig() {
   };
 }
 
-function resolveTranscriptionConfig() {
-  const settings = readStoredTranscriptionSettings();
+function resolveTranscriptionConfig(settings = readStoredTranscriptionSettings()) {
   const environmentWorkspace = String(process.env.DASHSCOPE_WORKSPACE_ID || process.env.DASHSCOPE_WORKSPACE || '').trim();
   const environmentRegion = String(process.env.DASHSCOPE_REGION || '').trim().toLowerCase();
   const region = ['beijing', 'singapore'].includes(environmentRegion)
@@ -3343,9 +3342,30 @@ function flushTranscriptionAudio(session) {
   }
 }
 
+function openTranscriptionSocket(config) {
+  const headers = {
+    Authorization: `Bearer ${config.apiKey}`,
+    'OpenAI-Beta': 'realtime=v1',
+    'User-Agent': 'DynamicPanel/0.3',
+  };
+  if (config.workspaceId) headers['X-DashScope-WorkSpace'] = config.workspaceId;
+  return new WebSocket(transcriptionUrl(config), { headers });
+}
+
+function sendTranscriptionConfig(socket) {
+  socket.send(JSON.stringify({
+    event_id: transcriptionEventId(), type: 'session.update',
+    session: {
+      input_audio_format: 'pcm', sample_rate: TRANSCRIPTION_SAMPLE_RATE,
+      input_audio_transcription: { language: 'zh' },
+      turn_detection: { type: 'server_vad', threshold: 0, silence_duration_ms: 400 },
+    },
+  }));
+}
+
 function connectTranscriptionSocket(session) {
   if (session.closed) return;
-  const socket = new WebSocket(transcriptionUrl(session.config), { headers: session.headers });
+  const socket = openTranscriptionSocket(session.config);
   session.socket = socket;
   session.completedItems = new Set();
   const active = () => !session.closed && session.socket === socket;
@@ -3355,14 +3375,7 @@ function connectTranscriptionSocket(session) {
   socket.on('open', () => {
     if (!active()) return;
     try {
-      socket.send(JSON.stringify({
-        event_id: transcriptionEventId(), type: 'session.update',
-        session: {
-          input_audio_format: 'pcm', sample_rate: TRANSCRIPTION_SAMPLE_RATE,
-          input_audio_transcription: { language: 'zh' },
-          turn_detection: { type: 'server_vad', threshold: 0, silence_duration_ms: 400 },
-        },
-      }));
+      sendTranscriptionConfig(socket);
     } catch (error) { reconnectTranscription(session, 'configuration_send_failed'); return; }
     let awaitingPong = false;
     socket.on('pong', () => { awaitingPong = false; });
@@ -3385,6 +3398,29 @@ function connectTranscriptionSocket(session) {
 }
 
 ipcMain.handle('transcription:get-config', () => publicTranscriptionConfig());
+
+const activeApiTests = new Set();
+ipcMain.handle('transcription:test-connection', async (event, input) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || !['asr', 'llm'].includes(input?.provider)) {
+    return { ok: false, error: 'denied' };
+  }
+  if (activeApiTests.has(input.provider)) return { ok: false, error: 'busy' };
+  activeApiTests.add(input.provider);
+  try {
+    let saved = {};
+    if (!String(input.apiKey || '').trim()) {
+      const settings = readStoredTranscriptionSettings({ migrate: false });
+      saved = input.provider === 'asr' ? resolveTranscriptionConfig(settings) : resolveLlmConfig(settings);
+    }
+    return await testApiConnection(input, saved, {
+      openSocket: openTranscriptionSocket,
+      sendConfig: sendTranscriptionConfig,
+      validatePublicHttpUrl,
+    });
+  } finally {
+    activeApiTests.delete(input.provider);
+  }
+});
 
 ipcMain.handle('transcription:set-config', (event, payload) => {
   const previous = readStoredTranscriptionSettings();
@@ -3431,14 +3467,8 @@ ipcMain.handle('transcription:start', (event) => {
   const existing = transcriptionSessions.get(event.sender.id);
   if (existing) closeTranscriptionSession(existing, { ok: false, error: 'replaced' });
   return new Promise((resolve) => {
-    const headers = {
-      Authorization: `Bearer ${config.apiKey}`,
-      'OpenAI-Beta': 'realtime=v1',
-      'User-Agent': 'DynamicPanel/0.3',
-    };
-    if (config.workspaceId) headers['X-DashScope-WorkSpace'] = config.workspaceId;
     const session = {
-      sender: event.sender, senderId: event.sender.id, config, headers,
+      sender: event.sender, senderId: event.sender.id, config,
       socket: null, finalSegments: [], interim: '', ready: false, closed: false,
       startSettled: false, finishResolve: null, connectTimer: null, finishTimer: null,
       retryTimer: null, heartbeatTimer: null, retryCount: 0, lastError: '',

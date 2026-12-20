@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('notchAPI', {
   deleteCredentials: (ids) => ipcRenderer.invoke('credentials:delete-many', ids),
   copyCredential: (id, field) => ipcRenderer.invoke('credentials:copy', { id, field }),
   getTranscriptionConfig: () => ipcRenderer.invoke('transcription:get-config'),
+  testApiConnection: (input) => ipcRenderer.invoke('transcription:test-connection', input),
   setTranscriptionConfig: (config) => ipcRenderer.invoke('transcription:set-config', config),
   startTranscription: () => ipcRenderer.invoke('transcription:start'),
   sendTranscriptionAudio: (bytes) => ipcRenderer.send('transcription:audio', bytes),
