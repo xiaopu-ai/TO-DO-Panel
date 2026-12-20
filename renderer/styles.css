@@ -153,6 +153,22 @@ body {
   position: relative;
 }
 
+/* 工作台展开时灵动岛窗口会隐藏，在面板同一位置继续显示录音灯。 */
+#app.expanded.is-recording::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  z-index: 30;
+  left: calc(50% - var(--notch-width, 200px) / 2 - 21px);
+  top: calc(var(--notch-h, 38px) / 2);
+  transform: translate(-50%, -50%);
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ffd33d;
+  box-shadow: 0 0 7px rgba(255, 211, 61, .55);
+}
+
 /* ============ 刘海条 ============ */
 .notch {
   width: 200px;
@@ -707,6 +723,7 @@ body {
 }
 
 .note-input,
+.recording-list,
 .transcription-settings-card,
 .settings-page,
 .settings-column-primary,
@@ -3219,7 +3236,7 @@ body {
 .transcription-fields-row.llm-fields-row { grid-template-columns: minmax(0, 1fr) 180px; }
 .recording-library-head { align-items: flex-start; flex-wrap: wrap; }
 .recording-list { margin: -4px; padding: 4px 12px 4px 4px; overflow-x: hidden; }
-.recording-item { width: calc(100% - 2px); transform-origin: center center; }
+.recording-item { flex-shrink: 0; width: calc(100% - 2px); transform-origin: center center; }
 .recording-item.active { border-color: transparent; box-shadow: inset 0 0 0 1px var(--hairline); }
 .recording-strands { opacity: .3; filter: saturate(1.24) contrast(1.05); }
 .home-recorder[data-state='recording'] .recording-strands { opacity: 1; }

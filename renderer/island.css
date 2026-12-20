@@ -236,22 +236,20 @@ button {
   color: var(--color-danger);
 }
 
-/* 用量仍在原位实时更新，黄灯消失时直接显示新数值。 */
-#ear-left.recording-feedback .ear-value {
-  position: relative;
-  color: transparent;
-}
-
-#ear-left.recording-feedback .ear-value::after {
-  content: '';
+/* 录音时用黄灯占据左侧百分比的位置，没有 AI 会话也显示。 */
+#ear-left[data-state='recording'] .ear-value {
   position: absolute;
-  inset: 0;
-  margin: auto;
+  right: 17px;
+  font-size: 0;
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--color-recording);
   box-shadow: 0 0 7px color-mix(in srgb, var(--color-recording) 55%, transparent);
+}
+
+#ear-left[data-state='recording'] .ear-glyph {
+  margin-right: 24px;
 }
 
 @keyframes ear-breathe {

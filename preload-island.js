@@ -11,7 +11,6 @@ contextBridge.exposeInMainWorld('islandAPI', {
   platform: process.platform,
   onLayout: (cb) => subscribe('island:layout', (event, metrics) => cb(metrics)),
   onUsage: (cb) => subscribe('island:usage', (event, usage) => cb(usage)),
-  onRecordingFeedback: cb => subscribe('island:recording-feedback', () => cb()),
   peek: (open, height) => ipcRenderer.invoke('island:peek', { open: open === true, height }),
   openPanel: () => ipcRenderer.send('island:open-panel'),
   onHover: (cb) => subscribe('island:hover', (event, hovering) => cb(hovering === true)),
