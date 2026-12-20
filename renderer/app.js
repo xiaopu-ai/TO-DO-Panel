@@ -74,7 +74,8 @@ if (document.readyState === 'loading') {
 } else {
   hydratePortableWorkspace();
 }
-window.notchAPI?.onWorkspaceChanged?.(() => {
+window.notchAPI?.onWorkspaceChanged?.(async () => {
+  await window.NotchWorkspace?.flushRecordingSaves?.();
   sessionStorage.removeItem('notch-workspace-hydrated');
   window.notchAPI.saveWorkspaceData(collectLocalStorageSnapshot()).finally(() => location.reload());
 });
@@ -139,8 +140,9 @@ if (statusToastAction) {
 
 window.addEventListener('beforeunload', () => dismissStatusToast(true));
 // 应用退出前主进程会来问一次：把还在撤销窗口内的删除立即执行掉，再回执。
-window.notchAPI?.onFlushPending?.(() => {
+window.notchAPI?.onFlushPending?.(async () => {
   dismissStatusToast(true);
+  await window.NotchWorkspace?.flushRecordingSaves?.();
   window.notchAPI.flushDone();
 });
 
@@ -775,6 +777,9 @@ let layoutMetrics = null;
 function applyLayoutMetrics(metrics) {
   if (!metrics) return;
   layoutMetrics = metrics;
+  if (metrics.notchWidth) {
+    document.documentElement.style.setProperty('--notch-width', `${metrics.notchWidth}px`);
+  }
   if (metrics.stripHeight) {
     document.documentElement.style.setProperty('--notch-h', `${metrics.stripHeight}px`);
   }

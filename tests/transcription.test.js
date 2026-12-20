@@ -49,7 +49,7 @@ function harness(stored) {
     vm.runInContext(source.slice(source.indexOf("ipcMain.handle('smart:organize-material'"), source.indexOf('const WINDOWS_LIST_JXA')), context);
   }
   vm.runInContext(source.slice(source.indexOf('function transcriptionUrl('), source.indexOf('// ============ 录音资料库')), context);
-  const call = (name, data) => handlers.get(`transcription:${name}`)({ sender }, data);
+  const call = (name, ...args) => handlers.get(`transcription:${name}`)({ sender }, ...args);
   const tick = (ms) => {
     const end = now + ms;
     while (true) {
@@ -261,6 +261,33 @@ test('half-open socket is detected even without a close event', async () => {
   h.context.closeAllTranscriptionSessions(); assert.equal(h.timers.size, 0);
 });
 
+test('finishing ASR keeps its tail and cannot consume the next recording', async () => {
+  const h = harness();
+  const first = h.call('start', 'first');
+  const a = h.connect();
+  await first;
+  const tail = h.call('finish', 'first');
+  const second = h.call('start', 'second');
+  const b = h.connect();
+  await second;
+  assert.equal(a.readyState, 1);
+  h.call('audio', Buffer.from([1]), 'first');
+  h.call('audio', Buffer.from([2]), 'second');
+  assert.equal(b.sent.filter(m => m.type === 'input_audio_buffer.append').length, 1);
+  b.message('conversation.item.input_audio_transcription.completed', { transcript: '第二段' });
+  a.message('conversation.item.input_audio_transcription.completed', { transcript: '第一段尾句' });
+  assert.equal(h.events.at(-1).sessionId, 'first');
+  const later = h.call('finish', 'second');
+  b.message('session.finished');
+  assert.equal((await later).transcript, '第二段');
+  h.tick(7000);
+  const result = await tail;
+  assert.equal(result.error, 'finish_timeout');
+  assert.equal(result.transcript, '第一段尾句');
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.context.transcriptionSessions.size, 0);
+});
+
 test('repeated spoken sentences survive, duplicate item delivery does not', async () => {
   const h = harness(); const start = h.call('start'); const socket = h.connect(); await start;
   for (const item_id of ['one', 'one', 'two']) {
@@ -281,12 +308,12 @@ function rendererHarness() {
     recordingStatus: 'recording', recordingTranscript: '已有文字', interimTranscript: '', transcriptionPrefix: '',
     recordingCaptureIssue: '', transcriptionStatus: 'connected', transcriptionAudioGap: false,
     transcriptionConfig: { configured: true }, recordingStartTask: { isPending: () => false },
-    transcriptionStartPromise: Promise.resolve({ ok: true }),
+    transcriptionId: 'test', uid: () => 'test',
     stopTranscriptionAudioPipeline() {}, updateRecordingUi() {},
   });
   vm.runInContext(source.slice(source.indexOf('  function currentRecordingText()'), source.indexOf('  function beginRecordingDraft()')), context);
   vm.runInContext(source.slice(source.indexOf('  async function finishCloudTranscription()'), source.indexOf('  function updateRecordingUi()')), context);
-  return { context, event: (e) => listener(e), finishCalls: () => finishCalls };
+  return { context, event: (e) => listener({ sessionId: 'test', ...e }), finishCalls: () => finishCalls };
 }
 
 test('disabled transcription ignores late events and preserves earlier text when resumed', async () => {
@@ -300,7 +327,7 @@ test('disabled transcription ignores late events and preserves earlier text when
   h.event({ type: 'transcript', final: '继续转写' });
   assert.equal(h.context.recordingTranscript, '已有文字 继续转写');
   h.context.window.notchAPI.finishTranscription = async () => ({ ok: true, transcript: '继续转写' });
-  await h.context.finishCloudTranscription();
+  assert.equal(await h.context.finishCloudTranscription(), '已有文字 继续转写');
   assert.equal(h.context.recordingTranscript, '已有文字 继续转写');
 });
 
@@ -309,9 +336,13 @@ test('renderer follows reconnect status and still finishes a disconnected sessio
   h.event({ type: 'status', status: 'reconnecting' });
   assert.equal(h.context.transcriptionStatus, 'reconnecting');
   assert.match(h.context.currentRecordingFeedback(), /重连/);
-  await h.context.finishCloudTranscription();
+  const finishing = h.context.finishCloudTranscription();
+  h.context.transcriptionId = 'next';
+  h.context.recordingTranscript = '下一条';
+  h.event({ type: 'transcript', final: '迟到的旧文字' });
   assert.equal(h.finishCalls(), 1);
-  assert.equal(h.context.recordingTranscript, '已有文字 末尾');
+  assert.equal(await finishing, '已有文字 末尾');
+  assert.equal(h.context.recordingTranscript, '下一条');
 });
 
 test('renderer keeps a visible gap warning after connection recovers', () => {
@@ -325,7 +356,7 @@ test('existing transcript does not hide reconnect feedback in recording detail',
   const h = rendererHarness();
   const feedback = { textContent: '' }, transcript = { value: '' };
   Object.assign(h.context, {
-    activeRecordingDraft: () => ({ id: 'draft' }), recordingStopDurationMs: 0,
+    activeRecordingDraft: () => ({ id: 'draft' }),
     currentDuration: () => 50000, recordingList: null, CSS: { escape: (s) => s },
     selectedRecordingId: 'draft', formatClock: () => '00:50',
     recordingDetail: { querySelector: (selector) => ({

@@ -120,11 +120,21 @@ function isUnread(tool) {
 }
 
 function renderEar(node, tool) {
+  if (node === ears.left && metrics.recording) {
+    node.hidden = false;
+    node.dataset.state = 'recording';
+    node.dataset.unread = 'false';
+    node.querySelector('.ear-glyph').hidden = !tool;
+    if (tool) node.querySelector('use').setAttribute('href', `#glyph-${tool.tool}`);
+    node.setAttribute('aria-label', '录音中，点击展开面板');
+    return;
+  }
   if (!tool) {
     node.hidden = true;
     return;
   }
   node.hidden = false;
+  node.querySelector('.ear-glyph').hidden = false;
   const hasPercent = Number.isFinite(tool.contextPercent);
   const percent = hasPercent ? Math.round(tool.contextPercent) : null;
   node.dataset.state = tool.state;
@@ -405,13 +415,6 @@ alertElement.addEventListener('keydown', (event) => {
 window.addEventListener('blur', () => reportAlertHover(false));
 
 api.onLayout(applyLayout);
-let recordingFeedbackTimer = null;
-api.onRecordingFeedback(() => {
-  if (metrics.mode !== 'live' || ears.left.hidden) return;
-  clearTimeout(recordingFeedbackTimer);
-  ears.left.classList.add('recording-feedback');
-  recordingFeedbackTimer = setTimeout(() => ears.left.classList.remove('recording-feedback'), 700);
-});
 api.onUsage((usage) => {
   tools = usage && Array.isArray(usage.tools) ? usage.tools : [];
   renderUsage();

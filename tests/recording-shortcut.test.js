@@ -118,6 +118,22 @@ test('double Fn needs two separate short taps with no intervening key', () => {
   assert.equal(tap(2600, 2), true);
 });
 
+test('double Fn can cross the cooldown boundary but never reuses taps or triggers too soon', () => {
+  const run = times => {
+    const press = simulateModifiers(true);
+    return times.filter(t => {
+      assert.equal(press(true, true, t), false);
+      return press(true, false, t + 50);
+    });
+  };
+  assert.deepEqual(run([0, 180, 580, 730]), [180, 730]);
+  assert.deepEqual(run([0, 180, 540, 679, 780]), [180]);
+  assert.deepEqual(run([0, 180, 320, 740]), [180]);
+  assert.deepEqual(run([0, 180, 580]), [180]);
+  assert.deepEqual(run([0, 450]), [450]);
+  assert.deepEqual(run([0, 451]), []);
+});
+
 test('other modifiers, system media keys and keys with the Fn flag do not count as Fn taps', () => {
   const handle = createFnGesture(false);
   const down = { type: 12, keyCode: 63, timestamp: 1, modifierFlags: 0x800000 };

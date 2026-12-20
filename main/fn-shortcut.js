@@ -15,7 +15,9 @@ function createFnGesture(doubleTap) {
     if (type === 14 && Number(event.subtype) !== 8) return false;
     const time = event.timestamp * 1000;
     const flags = Number(event.modifierFlags);
-    if (type !== 12 || Number(event.keyCode) !== 63 || (flags & 0x1e0000) || time < blockedUntil) {
+    // 双击允许提前 200ms 收到下一组的第一次按下，但两次触发仍须至少相隔 500ms。
+    const acceptAfter = doubleTap ? blockedUntil - 200 : blockedUntil;
+    if (type !== 12 || Number(event.keyCode) !== 63 || (flags & 0x1e0000) || time < acceptAfter) {
       down = firstTap = null;
       return false;
     }
@@ -34,6 +36,7 @@ function createFnGesture(doubleTap) {
       return false;
     }
     firstTap = null;
+    if (time < blockedUntil) return false;
     blockedUntil = time + 500;
     return true;
   };

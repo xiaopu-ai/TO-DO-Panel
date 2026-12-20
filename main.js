@@ -284,6 +284,7 @@ let islandWindow = null;
 let islandWindowReady = false;
 let islandPeekHeight = 0;
 let islandMode = 'hidden';
+let recordingIndicator = false;
 let islandHotRect = null; // 岛实际占据的屏幕区域，供悬停 + 空格判断
 let islandAlertDisplay = null; // 提醒出现时锁定的屏幕，避免中途跟着光标跳屏
 let agentMonitorEnabled = false;
@@ -748,7 +749,8 @@ function getIslandLayout() {
   const menuBarHeight = getCollapsedHeight(display);
   const coreWidth = notchGeometry.coreWidth(display);
   const tools = live ? islandTools() : [];
-  const leftEar = tools.length > 0 ? ISLAND_EAR_WIDTH : 0;
+  const showRecording = recordingIndicator && (alert || currentMode !== 'expanded');
+  const leftEar = tools.length > 0 || showRecording ? ISLAND_EAR_WIDTH : 0;
   const rightEar = tools.length > 1 ? ISLAND_EAR_WIDTH : 0;
   const screenCenter = area.x + area.width / 2;
 
@@ -763,7 +765,7 @@ function getIslandLayout() {
   if (alert || peek) {
     mode = alert ? 'alert' : 'peek';
     height = menuBarHeight + (alert ? ISLAND_ALERT_BODY_HEIGHT : islandPeekHeight);
-  } else if (live) {
+  } else if (live || showRecording) {
     mode = 'live';
     height = menuBarHeight;
   }
@@ -784,6 +786,7 @@ function getIslandLayout() {
       earWidth: ISLAND_EAR_WIDTH,
       leftEar: leftEar > 0,
       rightEar: rightEar > 0,
+      recording: showRecording,
       hasNotch: notchGeometry.hasNotch(display),
     },
   };
@@ -868,9 +871,14 @@ function sendIslandUsage() {
   });
 }
 
-ipcMain.on('shortcut:recording-feedback', event => {
-  if (event.sender !== mainWindow?.webContents || !islandWindowReady || !islandWindow?.isVisible()) return;
-  islandWindow.webContents.send('island:recording-feedback');
+function setRecordingIndicator(active) {
+  if (process.platform !== 'darwin' || recordingIndicator === active) return;
+  recordingIndicator = active;
+  if (!isQuitting) syncIsland();
+}
+
+ipcMain.on('recording:indicator', (event, active) => {
+  if (event.sender === mainWindow?.webContents) setRecordingIndicator(active === true);
 });
 
 function recoverClosedTaskNotificationWindow(targetWindow) {
@@ -1208,7 +1216,10 @@ ipcMain.on('island:open-panel', (event) => {
 
 const notchGeometry = createNotchGeometry({
   fallbackWidth: COLLAPSED_WIDTH,
-  onChange: () => syncIsland(),
+  onChange: () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('window:metrics-changed', getLayoutMetrics());
+    syncIsland();
+  },
 });
 
 const agentUsageMonitor = createAgentUsageMonitor({
@@ -1309,6 +1320,8 @@ function createWindow() {
   // 页面重载（工作区恢复 / 切换）后旧的导入投递作废，等新页面重新声明就绪。
   mainWindow.webContents.on('did-start-loading', resetTodoInboxRenderer);
   mainWindow.webContents.on('did-start-loading', stopShortcutCapture);
+  mainWindow.webContents.on('did-start-loading', () => setRecordingIndicator(false));
+  mainWindow.webContents.on('render-process-gone', () => setRecordingIndicator(false));
   mainWindow.webContents.on('render-process-gone', stopShortcutCapture);
   mainWindow.webContents.on('render-process-gone', resetTodoInboxRenderer);
 
@@ -1323,6 +1336,7 @@ function createWindow() {
     cancelCollapseWatchdog();
     hideWhenCollapsed = false;
     mainWindow = null;
+    setRecordingIndicator(false);
   });
 
   mainWindow.on('close', (event) => {
@@ -2103,6 +2117,7 @@ ipcMain.handle('todo-inbox:complete', (event, token, result) => {
 function getLayoutMetrics(display) {
   const d = display || getWindowDisplay();
   return {
+    notchWidth: notchGeometry.coreWidth(d),
     stripHeight: getCollapsedHeight(d), // 折叠黑条总高（= 菜单栏高 = 物理刘海高，不含唇边）
     menuBarHeight: getMenuBarHeight(d), // 折叠态菜单栏带高（折叠条上半部分被其拦截）
     chromeY: EXPANDED_CHROME_Y,
@@ -3358,7 +3373,7 @@ function transcriptionEventId() {
 
 function emitTranscription(session, payload) {
   if (session.sender && !session.sender.isDestroyed()) {
-    session.sender.send('transcription:event', payload);
+    session.sender.send('transcription:event', { ...payload, sessionId: session.id });
   }
 }
 
@@ -3373,7 +3388,7 @@ function closeTranscriptionSession(session, result = {}) {
   clearTimeout(session.finishTimer);
   clearTimeout(session.retryTimer);
   clearTimeout(session.heartbeatTimer);
-  if (transcriptionSessions.get(session.senderId) === session) transcriptionSessions.delete(session.senderId);
+  if (transcriptionSessions.get(session.key) === session) transcriptionSessions.delete(session.key);
   session.settleStart?.({ ok: false, error: result.error || 'connection_closed' });
   session.audioQueue = [];
   try { session.socket?.terminate(); } catch (error) {}
@@ -3620,21 +3635,27 @@ ipcMain.handle('transcription:set-config', (event, payload) => {
   }
 });
 
-ipcMain.handle('transcription:start', (event) => {
+ipcMain.handle('transcription:start', (event, id = '') => {
+  if (typeof id !== 'string' || id.length > 128) return { ok: false, error: 'invalid_session' };
   const config = resolveTranscriptionConfig();
   if (config.enabled === false) return { ok: false, error: 'disabled' };
   if (!config.apiKey) return { ok: false, error: 'not_configured' };
-  const existing = transcriptionSessions.get(event.sender.id);
-  if (existing) closeTranscriptionSession(existing, { ok: false, error: 'replaced' });
+  const key = `${event.sender.id}:${id}`;
+  // 每个窗口只采集一路音频，已发送 finish 的旧会话仍可接收自己的尾句。
+  for (const existing of transcriptionSessions.values()) {
+    if (existing.sender !== event.sender) continue;
+    if (existing.finishResolve && existing.key !== key) continue;
+    closeTranscriptionSession(existing, { ok: false, error: 'replaced' });
+  }
   return new Promise((resolve) => {
     const session = {
-      sender: event.sender, senderId: event.sender.id, config,
+      sender: event.sender, id, key, config,
       socket: null, finalSegments: [], interim: '', ready: false, closed: false,
       startSettled: false, finishResolve: null, connectTimer: null, finishTimer: null,
       retryTimer: null, heartbeatTimer: null, retryCount: 0, lastError: '',
       audioQueue: [], queuedBytes: 0, audioGap: false, completedItems: new Set(),
     };
-    transcriptionSessions.set(event.sender.id, session);
+    transcriptionSessions.set(key, session);
     session.settleStart = (result) => {
       if (session.startSettled) return;
       session.startSettled = true;
@@ -3644,8 +3665,9 @@ ipcMain.handle('transcription:start', (event) => {
   });
 });
 
-ipcMain.on('transcription:audio', (event, bytes) => {
-  const session = transcriptionSessions.get(event.sender.id);
+ipcMain.on('transcription:audio', (event, bytes, id = '') => {
+  if (typeof id !== 'string' || id.length > 128) return;
+  const session = transcriptionSessions.get(`${event.sender.id}:${id}`);
   if (!session || session.closed || session.finishResolve) return;
   const buffer = Buffer.from(bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes || []);
   if (!buffer.length || buffer.length > 512 * 1024) return;
@@ -3662,8 +3684,9 @@ ipcMain.on('transcription:audio', (event, bytes) => {
   flushTranscriptionAudio(session);
 });
 
-ipcMain.handle('transcription:finish', (event) => {
-  const session = transcriptionSessions.get(event.sender.id);
+ipcMain.handle('transcription:finish', (event, id = '') => {
+  if (typeof id !== 'string' || id.length > 128) return { ok: false, error: 'invalid_session' };
+  const session = transcriptionSessions.get(`${event.sender.id}:${id}`);
   if (!session || session.closed) return { ok: false, error: 'not_active', transcript: '' };
   if (session.finishResolve) return { ok: false, error: 'already_finishing', transcript: sessionTranscript(session) };
   return new Promise((resolve) => {
@@ -4207,7 +4230,7 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => {});
 
 // 退出前给渲染层一次机会把「撤销窗口内尚未真正执行的删除」落地（删音频文件、删保险库记录），
-// 否则删了一半就退出：密钥还留在保险库里，录音的音频成了孤儿文件。最多等 0.8 秒。
+// 同时等待已停止录音的转写与保存，正常情况下收到回执即退出。
 let quitFlushStarted = false;
 app.on('before-quit', (event) => {
   const canFlush = mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed();
@@ -4220,7 +4243,7 @@ app.on('before-quit', (event) => {
       finished = true;
       setTimeout(() => app.quit(), 150); // 留给已发出的文件删除落盘
     };
-    const timer = setTimeout(finish, 800);
+    const timer = setTimeout(finish, TRANSCRIPTION_FINISH_TIMEOUT_MS + 3000);
     ipcMain.once('app:flush-done', () => {
       clearTimeout(timer);
       finish();
