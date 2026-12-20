@@ -64,6 +64,15 @@ function formatTokens(value) {
 const resetTimeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 const resetDayFormat = new Intl.DateTimeFormat('zh-CN', { weekday: 'short' });
 
+// Codex 可能只在 primary 上报周额度，不能按窗口位置推断周期。
+function formatQuotaWindow(minutes) {
+  if (!minutes) return '额度';
+  if (minutes === 7 * 24 * 60) return '本周';
+  if (minutes > 1440 && minutes % 1440 === 0) return `${minutes / 1440} 天`;
+  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
+  return `${minutes} 分钟`;
+}
+
 function formatReset(resetsAt) {
   if (!resetsAt) return '';
   const date = new Date(resetsAt);
@@ -168,8 +177,9 @@ function renderPeek() {
 
     const quota = tool.quota;
     if (quota && (quota.primary || quota.secondary)) {
-      if (quota.primary) block.append(meterRow('5 小时', quota.primary.usedPercent, formatReset(quota.primary.resetsAt)));
-      if (quota.secondary) block.append(meterRow('本周', quota.secondary.usedPercent, formatReset(quota.secondary.resetsAt)));
+      for (const period of [quota.primary, quota.secondary]) {
+        if (period) block.append(meterRow(formatQuotaWindow(period.windowMinutes), period.usedPercent, formatReset(period.resetsAt)));
+      }
     } else {
       block.append(emptyRow('额度', tool.tool === 'claude' ? '未接入状态栏上报' : '暂无数据'));
     }
