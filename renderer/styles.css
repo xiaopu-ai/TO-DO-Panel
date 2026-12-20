@@ -706,21 +706,27 @@ body {
   color: var(--text-4);
 }
 
-.note-input::-webkit-scrollbar {
-  width: var(--scrollbar-w);
-}
+.note-input,
+.settings-page,
+.settings-column-primary,
+.settings-feature-grid,
+.settings-device-card {
+  &::-webkit-scrollbar {
+    width: var(--scrollbar-w);
+  }
 
-.note-input::-webkit-scrollbar-track {
-  background: transparent;
-}
+  &::-webkit-scrollbar-track {
+    background: transparent;
+  }
 
-.note-input::-webkit-scrollbar-thumb {
-  background: var(--scrollbar-thumb);
-  border-radius: var(--s-half);
-}
+  &::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: var(--s-half);
+  }
 
-.note-input::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-thumb-hover);
+  &::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-thumb-hover);
+  }
 }
 
 
