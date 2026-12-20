@@ -3151,8 +3151,8 @@ body {
 .settings-mirror-card > div { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 7px; }
 .settings-mirror-card p { max-width: 250px; }
 
-.settings-device-card { display: flex; flex-direction: column; }
-.settings-device-row { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 60px; border-bottom: 1px solid var(--hairline-soft); }
+.settings-device-card { display: flex; flex-direction: column; overflow-y: auto; color-scheme: dark; }
+.settings-device-row { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; border-bottom: 1px solid var(--hairline-soft); }
 .settings-device-row > div { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .settings-device-row span { color: var(--text-3); font-size: 10px; }
 .settings-device-row strong { overflow: hidden; color: var(--text-2); font-size: 10px; font-weight: 540; text-overflow: ellipsis; white-space: nowrap; }
@@ -3393,7 +3393,104 @@ body {
 .shortcut-recorder kbd { justify-self: end; padding: 5px 8px; border-radius: 9px; background: rgba(255,255,255,.08); color: #cbd9ff; font: 10px var(--font-mono); }
 .shortcut-recorder small { color: var(--text-4); font-size: 10px; line-height: 1.4; }
 .shortcut-recorder button { border: 0; background: transparent; color: var(--text-3); font: 9px var(--font); cursor: pointer; }
+.shortcut-recorder-actions { display: flex; gap: 4px; justify-self: end; }
+.shortcut-recorder-actions button:hover { color: var(--text-1); }
+#settings-recording-shortcut-clear:hover { color: var(--p0); }
 
+.shortcut-recorder:has(#shortcut-modes:not([hidden])) {
+  width: min(322px, calc(100% - 24px));
+  padding: 14px;
+  gap: 9px;
+  grid-template-columns: auto 1fr;
+  background: var(--surface-1);
+  border-color: var(--highlight-top);
+}
+#shortcut-modes:not([hidden]) {
+  display: contents;
+  & ~ small, .shortcut-recorder:has(&) > span { display: none; }
+  & ~ .shortcut-recorder-actions { grid-area: 1 / 2; }
+  & ~ .shortcut-recorder-actions button { font-size: 11px; padding: 0 5px; }
+}
+.shortcut-recorder:has(#shortcut-modes:not([hidden])) > kbd {
+  grid-area: 2 / 2;
+  background: none;
+  padding: 0;
+  color: var(--focus-ring);
+  font: 11px var(--font);
+}
+.shortcut-heading {
+  grid-area: 1 / 1 / 2 / 3;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 5px;
+  pointer-events: none;
+}
+.shortcut-heading svg {
+  color: white;
+  background: linear-gradient(#ff726d, #ef3328);
+  border-radius: 9px;
+  box-shadow: inset 0 1px 0 var(--highlight-top), 0 2px 5px #0003;
+}
+.shortcut-heading strong { display: block; font-size: 14px; color: var(--text-1); }
+.shortcut-heading span { font-size: 11px; color: var(--text-3); }
+.shortcut-keyboard {
+  grid-area: 2 / 1;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+.shortcut-choices {
+  grid-area: 3 / 1 / 4 / 3;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 9px;
+}
+.shortcut-choices button {
+  position: relative;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  aspect-ratio: 1.05;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-input);
+  background: var(--item-hover);
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-1);
+}
+.shortcut-choices svg {
+  width: 26px;
+  height: 26px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  color: var(--text-2);
+}
+.shortcut-choices button:hover { background: var(--tile-highlight); }
+.shortcut-choices button[aria-pressed="true"] {
+  border-color: var(--focus-ring);
+  background: color-mix(in srgb, var(--accent-blue) 73%, #003288);
+  color: white;
+}
+.shortcut-choices button[aria-pressed="true"] svg { color: inherit; }
+.shortcut-choices button[aria-pressed="true"]::after {
+  content: '';
+  position: absolute;
+  right: 11px;
+  top: 7px;
+  width: 4px;
+  height: 9px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(40deg);
+}
 /* 汽水音乐在四档尺寸中保持完全相同的信息顺序：Logo、名称、三枚控制键。 */
 .home-music,
 .home-music[data-widget-size='mini'],
