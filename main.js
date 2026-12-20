@@ -59,7 +59,9 @@ const {
   createForegroundMediaPermissionCoordinator,
 } = require('./main-services');
 const { createAgentUsageMonitor } = require('./main/agent-usage');
+const { testApiConnection } = require('./main/api-connection');
 const { createNotchGeometry } = require('./main/notch-geometry');
+const { startFnMonitor } = require('./main/fn-shortcut');
 const { createMusicPlayers, normalizeMusicPreference } = require('./main/music-players');
 const {
   buildPermissionList,
@@ -317,6 +319,10 @@ let clipPollingGeneration = 0;
 let spaceShortcutTimer = null;
 let spaceShortcutRegistered = false;
 let configuredShortcut = '';
+let recordingShortcut = '';
+let releaseRecordingShortcut = null;
+let changingRecordingShortcut = false;
+let shortcutCapture = null;
 let previousPasteTarget = null;
 let clipFeatureEnabled = false;
 let windowScanCache = new Map();
@@ -862,6 +868,11 @@ function sendIslandUsage() {
   });
 }
 
+ipcMain.on('shortcut:recording-feedback', event => {
+  if (event.sender !== mainWindow?.webContents || !islandWindowReady || !islandWindow?.isVisible()) return;
+  islandWindow.webContents.send('island:recording-feedback');
+});
+
 function recoverClosedTaskNotificationWindow(targetWindow) {
   if (islandWindow !== targetWindow) return;
   const interruptedNotification = activeTaskNotification;
@@ -1281,6 +1292,7 @@ function createWindow() {
 
   // 失焦时让渲染层走完整退场动画，再由渲染层请求缩小原生窗口。
   mainWindow.on('blur', () => {
+    stopShortcutCapture();
     if (mediaPermissionRequests > 0 || transientSystemInteractionRequests > 0) {
       cameraBlurDeferred = true;
       return;
@@ -1296,6 +1308,8 @@ function createWindow() {
 
   // 页面重载（工作区恢复 / 切换）后旧的导入投递作废，等新页面重新声明就绪。
   mainWindow.webContents.on('did-start-loading', resetTodoInboxRenderer);
+  mainWindow.webContents.on('did-start-loading', stopShortcutCapture);
+  mainWindow.webContents.on('render-process-gone', stopShortcutCapture);
   mainWindow.webContents.on('render-process-gone', resetTodoInboxRenderer);
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
@@ -1395,6 +1409,7 @@ function readAppSettings() {
   return {
     features,
     shortcut: isValidPanelShortcut(stored.shortcut) ? stored.shortcut : 'Space',
+    recordingShortcut: isValidRecordingShortcut(stored.recordingShortcut) ? stored.recordingShortcut : '',
     defaultTab: normalizeDefaultTabPreference(stored.defaultTab, features),
     agentMonitor: stored.agentMonitor !== false,
     musicPlayer: normalizeMusicPreference(stored.musicPlayer),
@@ -1405,7 +1420,7 @@ function readAppSettings() {
 }
 
 function publicAppSettings() {
-  return { ...readAppSettings(), autoLaunch: isAutoLaunchEnabled() };
+  return { ...readAppSettings(), recordingShortcutActive: Boolean(recordingShortcut), autoLaunch: isAutoLaunchEnabled() };
 }
 
 function saveAppSettings(settings) {
@@ -1505,6 +1520,112 @@ function isValidPanelShortcut(shortcut) {
     && /^(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Space|Tab|Escape|Left|Right|Up|Down|Home|End|PageUp|PageDown|Backspace|Delete|Enter)$/.test(key);
 }
 
+function isValidRecordingShortcut(shortcut) {
+  if (platformPolicy.recordingTap(shortcut)) return process.platform === 'darwin';
+  // 避免普通单键或 Shift + 字母在正常输入时误开麦克风。
+  return isValidPanelShortcut(shortcut) && /(?:^|\+)(CommandOrControl|Command|Control|Option|Alt)\+/.test(shortcut);
+}
+
+// 仅在录入单键时临时监听 Fn。其他功能键在聚焦的录入框内处理。
+function stopShortcutCapture() {
+  shortcutCapture?.stop?.();
+  shortcutCapture = null;
+}
+
+async function captureRecordingKey(event, enabled) {
+  if (process.platform !== 'darwin' || !mainWindow || event.sender !== mainWindow.webContents) {
+    return { ok: false, error: 'invalid' };
+  }
+  stopShortcutCapture();
+  if (!enabled) return { ok: true };
+  if (!mainWindow.isFocused()) return { ok: false, error: 'unfocused' };
+  const capture = {
+    send(key) {
+      if (shortcutCapture !== capture || !mainWindow?.isFocused()) return;
+      event.sender.send('shortcut:captured-key', key);
+    },
+  };
+  shortcutCapture = capture;
+  const binding = await startFnMonitor(false, () => capture.send('Fn'), () => {
+    if (shortcutCapture === capture) capture.send('');
+  });
+  if (shortcutCapture !== capture) {
+    binding.stop?.();
+    return { ok: false, error: 'cancelled' };
+  }
+  capture.stop = binding.stop;
+  return binding.error ? { ok: false, error: binding.error } : { ok: true };
+}
+
+function notifyShortcutSettings() {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings:changed', publicAppSettings());
+}
+
+async function bindRecordingShortcut(shortcut) {
+  const tap = platformPolicy.recordingTap(shortcut);
+  const accelerator = tap?.key || shortcut;
+  const toggle = () => {
+    if (shortcutCapture || !mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('shortcut:toggle-recording');
+  };
+  if (tap?.key === 'Fn') {
+    return startFnMonitor(tap.double, () => {
+      if (recordingShortcut === shortcut) toggle();
+    }, () => {
+      recordingShortcut = '';
+      releaseRecordingShortcut = null;
+      notifyShortcutSettings();
+    });
+  }
+  let lastPress = 0;
+  try {
+    const registered = globalShortcut.register(accelerator, () => {
+      if (shortcutCapture) {
+        lastPress = 0;
+        if (tap) shortcutCapture.send(accelerator);
+        return;
+      }
+      const now = Date.now();
+      const elapsed = now - lastPress;
+      lastPress = now;
+      if (tap && recordingShortcut.startsWith('Double')) {
+        if (elapsed >= 60 && elapsed <= 450) {
+          lastPress = 0;
+          toggle();
+        }
+      } else if (elapsed >= 650) toggle();
+    });
+    if (registered) return { stop: () => globalShortcut.unregister(accelerator) };
+  } catch {}
+  return { error: 'occupied' };
+}
+
+async function setRecordingShortcut(shortcut, persist = false) {
+  if (changingRecordingShortcut) return { ok: false, error: 'busy' };
+  if (shortcut && shortcut === configuredShortcut) return { ok: false, error: 'occupied' };
+  changingRecordingShortcut = true;
+  try {
+    const key = platformPolicy.recordingTap(shortcut)?.key;
+    const reuse = key && key !== 'Fn' && key === platformPolicy.recordingTap(recordingShortcut)?.key;
+    const changed = !reuse && (shortcut !== recordingShortcut || (persist && key === 'Fn'));
+    const binding = changed && shortcut ? await bindRecordingShortcut(shortcut) : {};
+    if (binding.error) return { ok: false, error: binding.error };
+    // 先确认新监听可用且设置已写入，再释放旧绑定。
+    if (isQuitting || (persist && !saveAppSettings({ ...readAppSettings(), recordingShortcut: shortcut }))) {
+      binding.stop?.();
+      return { ok: false, error: 'save_failed' };
+    }
+    if (changed) {
+      releaseRecordingShortcut?.();
+      releaseRecordingShortcut = binding.stop;
+    }
+    recordingShortcut = shortcut;
+    return { ok: true };
+  } finally {
+    changingRecordingShortcut = false;
+  }
+}
+
 function setPanelShortcut(shortcut) {
   if (!isValidPanelShortcut(shortcut)) return false;
   const previousShortcut = configuredShortcut || 'Space';
@@ -1545,7 +1666,7 @@ function applyAppSettings() {
     saveAppSettings(settings);
     setPanelShortcut('Space');
   }
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings:changed', publicAppSettings());
+  setRecordingShortcut(settings.recordingShortcut).then(notifyShortcutSettings);
 }
 
 function openRendererPanel(channel) {
@@ -1762,6 +1883,7 @@ ipcMain.handle('settings:set-auto-launch', (event, enabled) => {
 });
 ipcMain.handle('settings:set-shortcut', (event, accelerator) => {
   if (!isValidPanelShortcut(accelerator)) return { ok: false, error: 'invalid' };
+  if (accelerator === readAppSettings().recordingShortcut) return { ok: false, error: 'occupied' };
   if (!setPanelShortcut(accelerator)) return { ok: false, error: 'occupied' };
   const next = readAppSettings();
   next.shortcut = accelerator;
@@ -1769,6 +1891,17 @@ ipcMain.handle('settings:set-shortcut', (event, accelerator) => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings:changed', publicAppSettings());
   refreshTrayMenu();
   return { ok: true, shortcut: accelerator };
+});
+ipcMain.handle('settings:capture-recording-key', captureRecordingKey);
+ipcMain.handle('settings:set-recording-shortcut', async (event, accelerator) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return { ok: false, error: 'invalid' };
+  if (accelerator !== '' && !isValidRecordingShortcut(accelerator)) return { ok: false, error: 'invalid' };
+  if (accelerator && accelerator === configuredShortcut) return { ok: false, error: 'occupied' };
+  // 首次授权在用户设置快捷键时完成，后台触发不唤起授权窗口。
+  if (accelerator && !(await requestMacMediaAccess('microphone'))) return { ok: false, error: 'permission' };
+  const result = await setRecordingShortcut(accelerator, true);
+  if (result.ok) notifyShortcutSettings();
+  return result;
 });
 ipcMain.handle('workspace:get', () => ({ path: workspaceRoot(), portable: workspaceRoot() !== app.getPath('userData') }));
 ipcMain.handle('workspace:load-data', () => {
@@ -2020,7 +2153,10 @@ async function requestMacMediaAccess(mediaType) {
 
 // macOS 渲染层 getUserMedia 不会自动弹 TCC 授权，必须由主进程申请摄像头/麦克风权限。
 ipcMain.handle('media:camera', () => requestMacMediaAccess('camera'));
-ipcMain.handle('media:microphone', () => requestMacMediaAccess('microphone'));
+ipcMain.handle('media:microphone', (event, background) => {
+  if (background && process.platform === 'darwin') return systemPreferences.getMediaAccessStatus('microphone') === 'granted';
+  return requestMacMediaAccess('microphone');
+});
 
 ipcMain.handle('tasks:recent', () => taskCompletionHistory);
 
@@ -3117,7 +3253,7 @@ function getTranscriptionSettingsPath() {
   return path.join(app.getPath('userData'), TRANSCRIPTION_SETTINGS_FILE);
 }
 
-function readStoredTranscriptionSettings() {
+function readStoredTranscriptionSettings({ migrate = true } = {}) {
   const currentPath = getTranscriptionSettingsPath();
   const legacyPath = path.join(app.getPath('appData'), 'notch-todo', TRANSCRIPTION_SETTINGS_FILE);
   const readSettings = (settingsPath) => {
@@ -3131,7 +3267,7 @@ function readStoredTranscriptionSettings() {
   const current = readSettings(currentPath);
   const legacy = currentPath === legacyPath ? {} : readSettings(legacyPath);
   const selected = selectTranscriptionSettings(current, legacy);
-  if (!Object.keys(current).length && Object.keys(selected).length && currentPath !== legacyPath) {
+  if (migrate && !Object.keys(current).length && Object.keys(selected).length && currentPath !== legacyPath) {
     try {
       fs.mkdirSync(path.dirname(currentPath), { recursive: true });
       fs.writeFileSync(currentPath, JSON.stringify(selected), { mode: 0o600 });
@@ -3157,8 +3293,7 @@ function decryptStoredSecret(value) {
   }
 }
 
-function resolveLlmConfig() {
-  const settings = readStoredTranscriptionSettings();
+function resolveLlmConfig(settings = readStoredTranscriptionSettings()) {
   return {
     apiKey: String(process.env.NOTCH_LLM_API_KEY || decryptStoredSecret(settings.encryptedLlmApiKey)).trim(),
     baseUrl: String(settings.llmBaseUrl || 'https://api.deepseek.com').trim(),
@@ -3166,8 +3301,7 @@ function resolveLlmConfig() {
   };
 }
 
-function resolveTranscriptionConfig() {
-  const settings = readStoredTranscriptionSettings();
+function resolveTranscriptionConfig(settings = readStoredTranscriptionSettings()) {
   const environmentWorkspace = String(process.env.DASHSCOPE_WORKSPACE_ID || process.env.DASHSCOPE_WORKSPACE || '').trim();
   const environmentRegion = String(process.env.DASHSCOPE_REGION || '').trim().toLowerCase();
   const region = ['beijing', 'singapore'].includes(environmentRegion)
@@ -3343,9 +3477,30 @@ function flushTranscriptionAudio(session) {
   }
 }
 
+function openTranscriptionSocket(config) {
+  const headers = {
+    Authorization: `Bearer ${config.apiKey}`,
+    'OpenAI-Beta': 'realtime=v1',
+    'User-Agent': 'DynamicPanel/0.3',
+  };
+  if (config.workspaceId) headers['X-DashScope-WorkSpace'] = config.workspaceId;
+  return new WebSocket(transcriptionUrl(config), { headers });
+}
+
+function sendTranscriptionConfig(socket) {
+  socket.send(JSON.stringify({
+    event_id: transcriptionEventId(), type: 'session.update',
+    session: {
+      input_audio_format: 'pcm', sample_rate: TRANSCRIPTION_SAMPLE_RATE,
+      input_audio_transcription: { language: 'zh' },
+      turn_detection: { type: 'server_vad', threshold: 0, silence_duration_ms: 400 },
+    },
+  }));
+}
+
 function connectTranscriptionSocket(session) {
   if (session.closed) return;
-  const socket = new WebSocket(transcriptionUrl(session.config), { headers: session.headers });
+  const socket = openTranscriptionSocket(session.config);
   session.socket = socket;
   session.completedItems = new Set();
   const active = () => !session.closed && session.socket === socket;
@@ -3355,14 +3510,7 @@ function connectTranscriptionSocket(session) {
   socket.on('open', () => {
     if (!active()) return;
     try {
-      socket.send(JSON.stringify({
-        event_id: transcriptionEventId(), type: 'session.update',
-        session: {
-          input_audio_format: 'pcm', sample_rate: TRANSCRIPTION_SAMPLE_RATE,
-          input_audio_transcription: { language: 'zh' },
-          turn_detection: { type: 'server_vad', threshold: 0, silence_duration_ms: 400 },
-        },
-      }));
+      sendTranscriptionConfig(socket);
     } catch (error) { reconnectTranscription(session, 'configuration_send_failed'); return; }
     let awaitingPong = false;
     socket.on('pong', () => { awaitingPong = false; });
@@ -3385,6 +3533,29 @@ function connectTranscriptionSocket(session) {
 }
 
 ipcMain.handle('transcription:get-config', () => publicTranscriptionConfig());
+
+const activeApiTests = new Set();
+ipcMain.handle('transcription:test-connection', async (event, input) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || !['asr', 'llm'].includes(input?.provider)) {
+    return { ok: false, error: 'denied' };
+  }
+  if (activeApiTests.has(input.provider)) return { ok: false, error: 'busy' };
+  activeApiTests.add(input.provider);
+  try {
+    let saved = {};
+    if (!String(input.apiKey || '').trim()) {
+      const settings = readStoredTranscriptionSettings({ migrate: false });
+      saved = input.provider === 'asr' ? resolveTranscriptionConfig(settings) : resolveLlmConfig(settings);
+    }
+    return await testApiConnection(input, saved, {
+      openSocket: openTranscriptionSocket,
+      sendConfig: sendTranscriptionConfig,
+      validatePublicHttpUrl,
+    });
+  } finally {
+    activeApiTests.delete(input.provider);
+  }
+});
 
 ipcMain.handle('transcription:set-config', (event, payload) => {
   const previous = readStoredTranscriptionSettings();
@@ -3431,14 +3602,8 @@ ipcMain.handle('transcription:start', (event) => {
   const existing = transcriptionSessions.get(event.sender.id);
   if (existing) closeTranscriptionSession(existing, { ok: false, error: 'replaced' });
   return new Promise((resolve) => {
-    const headers = {
-      Authorization: `Bearer ${config.apiKey}`,
-      'OpenAI-Beta': 'realtime=v1',
-      'User-Agent': 'DynamicPanel/0.3',
-    };
-    if (config.workspaceId) headers['X-DashScope-WorkSpace'] = config.workspaceId;
     const session = {
-      sender: event.sender, senderId: event.sender.id, config, headers,
+      sender: event.sender, senderId: event.sender.id, config,
       socket: null, finalSegments: [], interim: '', ready: false, closed: false,
       startSettled: false, finishResolve: null, connectTimer: null, finishTimer: null,
       retryTimer: null, heartbeatTimer: null, retryCount: 0, lastError: '',
@@ -4052,6 +4217,8 @@ app.on('will-quit', () => {
   agentUsageMonitor.stop();
   if (islandHoverTimer) clearInterval(islandHoverTimer);
   closeAllTranscriptionSessions();
+  stopShortcutCapture();
+  releaseRecordingShortcut?.();
   globalShortcut.unregisterAll();
   stopClipboardPolling();
 });

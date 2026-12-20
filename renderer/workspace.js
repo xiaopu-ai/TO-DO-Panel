@@ -767,6 +767,8 @@
   const settingsMirrorChoose = document.getElementById('settings-mirror-choose');
   const settingsShortcutValue = document.getElementById('settings-shortcut-value');
   const settingsShortcutChange = document.getElementById('settings-shortcut-change');
+  const recordingShortcutValue = document.getElementById('settings-recording-shortcut-value');
+  const recordingShortcutChange = document.getElementById('settings-recording-shortcut-change');
   const settingsDefaultTab = document.getElementById('settings-default-tab');
   const settingsWorkspaceKind = document.getElementById('settings-workspace-kind');
   const settingsWorkspacePath = document.getElementById('settings-workspace-path');
@@ -940,7 +942,69 @@
     }
   }
 
+  const connectionErrors = {
+    missing_key: '请先输入 API Key',
+    workspace: '请检查地域和 Workspace ID',
+    missing_model: '请填写模型名称',
+    url: '请填写有效的 HTTPS Base URL',
+    endpoint: '服务地址不可达，请检查公网域名',
+    new_origin: '服务地址已更换，请重新输入 API Key',
+    auth: '密钥无效，请检查 API Key',
+    denied: '无访问权限，请检查服务授权',
+    quota: '余额不足或额度已耗尽',
+    rate: '请求过于频繁，请稍后重试',
+    model: '模型不可用，请检查模型名称或权限',
+    not_found: '接口或模型不存在，请检查配置',
+    timeout: '连接超时，请检查网络后重试',
+    response: '已收到响应，但返回格式不符合要求',
+    network: '连接失败，请检查网络或服务地址',
+    busy: '正在测试，请稍后重试',
+  };
+
+  function bindConnectionTest(provider, fields, readInput) {
+    const button = document.getElementById(provider + '-test');
+    const result = document.getElementById(provider + '-test-result');
+    const hint = result.textContent;
+    let revision = 0;
+    function reset() {
+      revision++;
+      result.textContent = hint;
+      delete result.dataset.state;
+    }
+    for (const field of fields) field.addEventListener('input', reset);
+    button.addEventListener('click', async () => {
+      if (button.disabled) return;
+      const current = ++revision;
+      button.disabled = true;
+      button.textContent = '测试中…';
+      result.textContent = '';
+      delete result.dataset.state;
+      let reply;
+      try {
+        reply = await window.notchAPI.testApiConnection({ provider, ...readInput() });
+      } catch {
+        reply = { ok: false, error: 'network' };
+      } finally {
+        button.disabled = false;
+        button.textContent = '测试连接';
+      }
+      if (revision !== current) return;
+      result.dataset.state = reply?.ok ? 'success' : 'error';
+      result.textContent = reply?.ok ? '连接成功' : connectionErrors[reply?.error] || '测试失败，请检查配置或稍后重试';
+    });
+    return reset;
+  }
+
+  const resetAsrTest = bindConnectionTest('asr', [transcriptionApiKey, transcriptionRegion, transcriptionWorkspace], () => ({
+    apiKey: transcriptionApiKey.value, region: transcriptionRegion.value, workspaceId: transcriptionWorkspace.value,
+  }));
+  const resetLlmTest = bindConnectionTest('llm', [llmApiKey, llmBaseUrl, llmModel], () => ({
+    apiKey: llmApiKey.value, baseUrl: llmBaseUrl.value, model: llmModel.value,
+  }));
+
   function updateTranscriptionConfigUi() {
+    resetAsrTest();
+    resetLlmTest();
     const statuses = Domain.apiCredentialStatuses(transcriptionConfig);
     if (transcriptionApiStatus) {
       transcriptionApiStatus.textContent = statuses.transcription.label;
@@ -983,6 +1047,14 @@
       settingsLlmStatus.dataset.state = summary.llm.state;
     }
     if (settingsShortcutValue) settingsShortcutValue.textContent = summary.shortcut;
+    const shortcut = settingsAppSettings?.recordingShortcut;
+    const tap = window.NotchPlatform.recordingTap(shortcut);
+    const label = tap ? tap.key + (tap.double ? ' 双击' : ' 单击') : shortcut;
+    const action = shortcut && !settingsAppSettings.recordingShortcutActive
+      ? (tap?.key === 'Fn' ? '未生效，请检查输入监控权限' : '快捷键已被占用')
+      : '开始或停止并保存';
+    recordingShortcutValue.textContent = `${label || '未设置'} · ${action}`;
+    recordingShortcutChange.textContent = shortcut ? '重新录制' : '设置';
     if (settingsDefaultTab) {
       const visibleTabs = new Set(Domain.visiblePanelTabs(
         ['home', 'todo', 'notes', 'links', 'recordings', 'credentials', 'clip', 'settings'],
@@ -1082,6 +1154,10 @@
   function closeTranscriptionSettings() {
     if (!transcriptionSettingsBackdrop || transcriptionSettingsBackdrop.hidden) return;
     transcriptionSettingsBackdrop.hidden = true;
+    transcriptionApiKey.value = '';
+    llmApiKey.value = '';
+    resetAsrTest();
+    resetLlmTest();
     // 把焦点还给打开它的控件，键盘用户不会被丢回页面开头。
     if (transcriptionSettingsOpener && transcriptionSettingsOpener.isConnected) transcriptionSettingsOpener.focus();
     transcriptionSettingsOpener = null;
@@ -1491,9 +1567,21 @@
     }
   }
 
-  function chooseRecordingMimeType() {
-    const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
-    return candidates.find((type) => window.MediaRecorder && MediaRecorder.isTypeSupported(type)) || '';
+  function startAudioRecorder(stream) {
+    // 指定 AAC-LC，避免把封装为 MP4 的其他编码当成 AAC。部分设备只在启动时报告编码器不可用。
+    for (const mimeType of ['audio/mp4;codecs=mp4a.40.2', 'audio/webm;codecs=opus', 'audio/webm']) {
+      if (!MediaRecorder.isTypeSupported(mimeType)) continue;
+      try {
+        const recorder = new MediaRecorder(stream, { mimeType });
+        recorder.start(1000);
+        return recorder;
+      } catch (error) {
+        if (error.name !== 'NotSupportedError') throw error;
+      }
+    }
+    const recorder = new MediaRecorder(stream);
+    recorder.start(1000);
+    return recorder;
   }
 
   async function finalizeRecording(blob, durationMs) {
@@ -1570,10 +1658,10 @@
     updateRecordingUi();
   }
 
-  async function startRecordingAttempt() {
+  async function startRecordingAttempt(background = false) {
     if (recordingStatus !== 'idle' || !navigator.mediaDevices || !window.MediaRecorder) return;
     try {
-      if (window.notchAPI && !(await window.notchAPI.ensureMicrophone())) {
+      if (window.notchAPI && !(await window.notchAPI.ensureMicrophone(background))) {
         if (liveTranscript) {
           liveTranscript.textContent = '无法访问麦克风 · 请在系统设置中授权';
           liveTranscript.hidden = false;
@@ -1597,8 +1685,10 @@
         updateRecordingUi();
       });
       startRecordingStrands(mediaStream);
-      const mimeType = chooseRecordingMimeType();
-      mediaRecorder = new MediaRecorder(mediaStream, mimeType ? { mimeType } : undefined);
+      mediaRecorder = startAudioRecorder(mediaStream);
+      if (background) {
+        mediaRecorder.addEventListener('start', () => window.notchAPI?.signalRecordingShortcut?.(), { once: true });
+      }
       audioChunks = [];
       recordingTranscript = '';
       interimTranscript = '';
@@ -1616,7 +1706,7 @@
       };
       mediaRecorder.onstop = async () => {
         const durationMs = recordingStopDurationMs || currentDuration();
-        const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || mimeType || 'audio/webm' });
+        const blob = new Blob(audioChunks, { type: audioChunks[0]?.type || mediaRecorder.mimeType || 'audio/webm' });
         stopMediaTracks();
         if (transcriptionFinishPromise) {
           await transcriptionFinishPromise;
@@ -1624,7 +1714,6 @@
         }
         finalizeRecording(blob, durationMs);
       };
-      mediaRecorder.start(1000);
       recordingStatus = 'recording';
       transcriptionStatus = 'idle';
       transcriptionAudioGap = false;
@@ -1656,6 +1745,12 @@
     return recordingStartTask.run(startRecordingAttempt);
   }
 
+  function toggleRecordingFromShortcut() {
+    if (recordingStartTask.isPending() || recordingStatus === 'saving') return;
+    if (recordingStatus === 'idle') return recordingStartTask.run(() => startRecordingAttempt(true));
+    stopRecording(true);
+  }
+
   function togglePauseRecording() {
     if (!mediaRecorder) return;
     if (recordingStatus === 'recording') {
@@ -1673,7 +1768,7 @@
     updateRecordingUi();
   }
 
-  function stopRecording() {
+  function stopRecording(fromShortcut = false) {
     if (!mediaRecorder || !['recording', 'paused'].includes(recordingStatus)) return;
     recordingStopDurationMs = currentDuration();
     recordingStatus = 'saving';
@@ -1686,6 +1781,7 @@
     updateRecordingUi();
     try {
       mediaRecorder.stop();
+      if (fromShortcut === true) window.notchAPI?.signalRecordingShortcut?.();
     } catch (error) {
       stopMediaTracks();
       recordingStatus = 'idle';
@@ -1786,6 +1882,11 @@
   settingsShortcutChange?.addEventListener('click', () => {
     document.dispatchEvent(new CustomEvent('notch:record-shortcut'));
   });
+  recordingShortcutChange.addEventListener('click', () => {
+    document.dispatchEvent(new CustomEvent('notch:record-shortcut', {
+      detail: { mode: 'recording', shortcut: settingsAppSettings?.recordingShortcut },
+    }));
+  });
   settingsDefaultTab?.addEventListener('change', async () => {
     if (!window.notchAPI?.setDefaultTab) return;
     const previous = settingsAppSettings?.defaultTab || 'home';
@@ -1833,9 +1934,9 @@
   window.notchAPI?.onMirrorImageChanged?.(applySettingsMirrorCover);
 
   async function loadRecordingAudio(recording, container) {
-    if (!window.notchAPI || !recording.audioPath) return;
-    const result = await window.notchAPI.readRecording(recording.audioPath);
-    if (!result || selectedRecordingId !== recording.id || !container.isConnected) {
+    const result = recording.audioPath && await window.notchAPI?.readRecording(recording.audioPath).catch(() => null);
+    if (selectedRecordingId !== recording.id || !container.isConnected) return;
+    if (!result) {
       container.textContent = '音频文件不可用';
       return;
     }
@@ -2805,6 +2906,7 @@
   window.NotchWorkspace = {
     refreshWindows,
     startRecording,
+    toggleRecordingFromShortcut,
     isRecordingActive: isRecordingBusy,
   };
 })();

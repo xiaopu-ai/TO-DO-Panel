@@ -10,7 +10,7 @@ function harness() {
   let now = 0, timerId = 0;
   class Socket extends EventEmitter {
     static OPEN = 1;
-    constructor() { super(); this.readyState = 0; this.sent = []; sockets.push(this); }
+    constructor(url, options) { super(); this.url = url; this.headers = options.headers; this.readyState = 0; this.sent = []; sockets.push(this); }
     send(raw) { this.sent.push(JSON.parse(raw)); }
     open() { this.readyState = 1; this.emit('open'); }
     message(type, payload = {}) { this.emit('message', JSON.stringify({ type, ...payload })); }
@@ -24,6 +24,10 @@ function harness() {
     TRANSCRIPTION_MODEL: 'qwen3-asr-flash-realtime', TRANSCRIPTION_SAMPLE_RATE: 16000,
     TRANSCRIPTION_FINISH_TIMEOUT_MS: 7000, transcriptionSessions: new Map(),
     resolveTranscriptionConfig: () => ({ apiKey: 'test', region: 'beijing' }),
+    mainWindow: { webContents: sender },
+    testApiConnection: require('../main/api-connection').testApiConnection,
+    readStoredTranscriptionSettings: ({ migrate }) => { assert.equal(migrate, false); return {}; },
+    validatePublicHttpUrl: () => null,
     publicTranscriptionConfig: () => ({}),
     ipcMain: { handle: (name, fn) => handlers.set(name, fn), on: (name, fn) => handlers.set(name, fn) },
     setTimeout: (fn, ms) => { timers.set(++timerId, { fn, at: now + ms }); return timerId; },
@@ -44,6 +48,60 @@ function harness() {
   const connect = () => { const socket = sockets.at(-1); socket.open(); socket.message('session.updated'); return socket; };
   return { sockets, events, timers, call, tick, connect, context };
 }
+
+test('testing ASR waits for acknowledgement without audio, replacing a live session or retrying', async () => {
+  const h = harness();
+  const start = h.call('start');
+  const live = h.connect();
+  await start;
+  h.context.readStoredTranscriptionSettings = () => assert.fail('draft tests must not read stored credentials');
+  const input = { provider: 'asr', region: 'singapore', workspaceId: 'demo', apiKey: 'draft' };
+  const test = h.call('test-connection', input);
+  const probe = h.sockets[1];
+  probe.open();
+  probe.message('session.created');
+  assert.equal((await h.call('test-connection', input)).error, 'busy');
+  assert.match(probe.url, /^wss:\/\/demo\.ap-southeast-1\./);
+  assert.equal(probe.headers.Authorization, 'Bearer draft');
+  assert.equal(probe.headers['X-DashScope-WorkSpace'], 'demo');
+  assert.deepEqual(probe.sent.map(m => m.type), ['session.update']);
+  probe.message('session.updated');
+  assert.deepEqual(await test, { ok: true });
+  assert.equal(probe.readyState, 3);
+  h.call('audio', Buffer.from([1, 2]));
+  assert.equal(live.sent.at(-1).type, 'input_audio_buffer.append');
+  h.context.closeAllTranscriptionSessions();
+  h.tick(60000);
+  assert.equal(h.sockets.length, 2);
+});
+
+test('ASR rejects failed WebSocket handshakes without sending a session update', async () => {
+  const h = harness();
+  const pending = h.call('test-connection', { provider: 'asr' });
+  const socket = h.sockets[0];
+  socket.emit('unexpected-response', null, { statusCode: 401, destroy() {} });
+  assert.deepEqual(await pending, { ok: false, error: 'auth' });
+  assert.equal(socket.sent.length, 0);
+  assert.equal(socket.readyState, 3);
+});
+
+test('ASR test uses the saved key, redacts provider errors and closes on timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness();
+  const input = { provider: 'asr', workspaceId: '' };
+  const first = h.call('test-connection', input);
+  const socket = h.sockets[0];
+  assert.equal(socket.headers.Authorization, 'Bearer test');
+  socket.open();
+  socket.message('error', { error: { code: 'InvalidApiKey', message: 'private details' } });
+  assert.deepEqual(await first, { ok: false, error: 'auth' });
+  const stalled = h.call('test-connection', input);
+  t.mock.timers.tick(10000);
+  assert.deepEqual(await stalled, { ok: false, error: 'timeout' });
+  assert.equal(h.sockets[1].readyState, 3);
+  assert.equal((await h.call('test-connection', { ...input, workspaceId: 'bad/path' })).error, 'workspace');
+  assert.equal(h.sockets.length, 2);
+});
 
 test('unexpected close reconnects, buffers new audio and preserves earlier transcript', async () => {
   const h = harness();

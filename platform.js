@@ -31,5 +31,10 @@
   function portableMediaPath(directory, value) {
     return `${directory}/${String(value).replace(/\\/g, '/').split('/').pop()}`;
   }
-  return { capabilities, effectiveHiddenModules, panelBounds, portableMediaPath };
+  function recordingTap(shortcut) {
+    if (typeof shortcut !== 'string') return null;
+    const match = /^(Double)?(Fn|F(?:[1-9]|1[0-9]|2[0-4]))$/.exec(shortcut);
+    return match ? { key: match[2], double: Boolean(match[1]) } : null;
+  }
+  return { capabilities, effectiveHiddenModules, panelBounds, portableMediaPath, recordingTap };
 });
