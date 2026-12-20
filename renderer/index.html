@@ -553,14 +553,18 @@
             <div class="transcription-settings-head">
               <div>
                 <strong id="transcription-settings-title">API 配置</strong>
-                <span>实时转写与智能命名 · 密钥仅加密保存在本机</span>
+                <span>开关在保存后生效，关闭不会删除本机密钥。</span>
               </div>
               <button id="transcription-settings-close" type="button" aria-label="关闭转写设置">×</button>
             </div>
             <div class="transcription-field api-key-field">
               <div class="api-field-heading">
                 <label for="transcription-api-key">通义百炼实时转写 API Key</label>
-                <small id="transcription-api-status" data-state="empty">未配置</small>
+                <small id="transcription-api-status"></small>
+                <label class="api-switch">
+                  <input id="asr-enabled" type="checkbox" role="switch" aria-label="开启实时转写" />
+                  <i aria-hidden="true"></i>
+                </label>
               </div>
               <div class="api-key-row">
                 <input id="transcription-api-key" type="password" placeholder="已配置时留空即可" autocomplete="off" spellcheck="false" />
@@ -584,11 +588,15 @@
                 <input id="transcription-workspace" type="text" placeholder="业务空间 ID" autocomplete="off" spellcheck="false" />
               </label>
             </div>
-            <div class="api-settings-divider"><span>智能命名与分组</span><small>OpenAI-compatible</small></div>
+            <div class="api-settings-divider"><span>智能命名与分组</span><small>录音、笔记和链接</small></div>
             <div class="transcription-field api-key-field">
               <div class="api-field-heading">
                 <label for="llm-api-key">DeepSeek API Key</label>
-                <small id="llm-api-status" data-state="empty">未配置</small>
+                <small id="llm-api-status"></small>
+                <label class="api-switch">
+                  <input id="llm-enabled" type="checkbox" role="switch" aria-label="开启智能命名与分组" />
+                  <i aria-hidden="true"></i>
+                </label>
               </div>
               <div class="api-key-row">
                 <input id="llm-api-key" type="password" placeholder="已配置时留空即可" autocomplete="off" spellcheck="false" />

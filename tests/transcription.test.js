@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 
 // Exercise the actual main-process IPC handlers without a microphone or cloud key.
-function harness() {
+function harness(stored) {
   const sockets = [], events = [], timers = new Map(), handlers = new Map();
   let now = 0, timerId = 0;
   class Socket extends EventEmitter {
@@ -20,7 +20,7 @@ function harness() {
   }
   const sender = { id: 1, isDestroyed: () => false, send: (_, data) => events.push(data) };
   const context = vm.createContext({
-    WebSocket: Socket, Buffer, crypto: require('node:crypto'),
+    WebSocket: Socket, Buffer, AbortController, AbortSignal, crypto: require('node:crypto'),
     TRANSCRIPTION_MODEL: 'qwen3-asr-flash-realtime', TRANSCRIPTION_SAMPLE_RATE: 16000,
     TRANSCRIPTION_FINISH_TIMEOUT_MS: 7000, transcriptionSessions: new Map(),
     resolveTranscriptionConfig: () => ({ apiKey: 'test', region: 'beijing' }),
@@ -34,6 +34,20 @@ function harness() {
     clearTimeout: (id) => timers.delete(id),
   });
   const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
+  if (stored) {
+    Object.assign(context, {
+      URL, LINK_FETCH_TIMEOUT_MS: 5000, process: { env: {} },
+      readStoredTranscriptionSettings: () => stored,
+      getTranscriptionSettingsPath: () => 'settings.json',
+      fs: { writeFileSync: (_, data) => { stored = JSON.parse(data); } },
+      safeStorage: { isEncryptionAvailable: () => true, decryptString: bytes => bytes.toString() },
+      validatePublicHttpUrl: async endpoint => new URL(endpoint),
+      fetch: async () => assert.fail('unexpected network request'),
+    });
+    vm.runInContext(source.slice(source.indexOf('function decryptStoredApiKey('), source.indexOf('function transcriptionUrl(')), context);
+    vm.runInContext(source.slice(source.indexOf('async function enrichLinkMetadata('), source.indexOf('async function inspectLink(')), context);
+    vm.runInContext(source.slice(source.indexOf("ipcMain.handle('smart:organize-material'"), source.indexOf('const WINDOWS_LIST_JXA')), context);
+  }
   vm.runInContext(source.slice(source.indexOf('function transcriptionUrl('), source.indexOf('// ============ 录音资料库')), context);
   const call = (name, data) => handlers.get(`transcription:${name}`)({ sender }, data);
   const tick = (ms) => {
@@ -46,15 +60,85 @@ function harness() {
     now = end;
   };
   const connect = () => { const socket = sockets.at(-1); socket.open(); socket.message('session.updated'); return socket; };
-  return { sockets, events, timers, call, tick, connect, context };
+  return { sockets, events, timers, call, tick, connect, context, handlers };
 }
+
+test('independent switches keep legacy keys, cancel active ASR and block disabled providers', async () => {
+  const saved = {
+    encryptedApiKey: Buffer.from('asr-test').toString('base64'),
+    encryptedLlmApiKey: Buffer.from('llm-test').toString('base64'),
+  };
+  const h = harness(saved);
+  const initial = h.call('get-config');
+  assert.equal(initial.asrEnabled, true);
+  assert.equal(initial.llmEnabled, true);
+  const start = h.call('start');
+  const live = h.connect();
+  await start;
+  const probe = h.call('test-connection', { provider: 'asr' });
+  const state = h.call('set-config', { asrEnabled: false, llmEnabled: true });
+  assert.equal(state.ok, true);
+  assert.equal(state.asrEnabled, false);
+  assert.equal(state.llmEnabled, true);
+  assert.equal(live.readyState, 3);
+  assert.equal((await probe).error, 'disabled');
+  assert.equal(h.sockets[1].readyState, 3);
+  h.context.process.env = { DASHSCOPE_API_KEY: 'override', NOTCH_LLM_API_KEY: 'override' };
+  assert.equal(h.call('start').error, 'disabled');
+  assert.equal((await h.call('test-connection', { provider: 'asr', apiKey: 'draft' })).error, 'disabled');
+  h.tick(60000);
+  assert.equal(h.sockets.length, 2);
+  const organize = payload => h.handlers.get('smart:organize-material')({}, payload);
+  let requests = 0;
+  h.context.fetch = async () => { requests++; return { ok: false, status: 503 }; };
+  await organize({ kind: 'note', text: '测试' });
+  assert.equal(requests, 1);
+  h.call('set-config', { llmEnabled: false });
+  assert.equal(h.call('get-config').asrEnabled, false);
+  for (const kind of ['note', 'recording']) {
+    assert.equal((await organize({ kind, text: '测试' })).error, 'disabled');
+  }
+  assert.equal((await h.context.enrichLinkMetadata('https://example.com', '原名')).title, '原名');
+  assert.equal((await h.call('test-connection', { provider: 'llm' })).error, 'disabled');
+  assert.equal(requests, 1);
+  h.context.process.env = {};
+  const restored = h.call('set-config', { asrEnabled: true, llmEnabled: false });
+  assert.equal(restored.configured && restored.llmConfigured, true);
+  assert.equal(restored.llmEnabled, false);
+  assert.equal(h.context.resolveTranscriptionConfig().apiKey, 'asr-test');
+  assert.equal(h.context.resolveLlmConfig().apiKey, 'llm-test');
+  assert.doesNotMatch(JSON.stringify(restored), /asr-test|llm-test|encryptedApiKey|encryptedLlmApiKey/);
+});
+
+test('turning off intelligent naming cancels ongoing requests and leaves live ASR connected', async () => {
+  const h = harness({});
+  h.context.process.env = { DASHSCOPE_API_KEY: 'test', NOTCH_LLM_API_KEY: 'test' };
+  const start = h.call('start');
+  const live = h.connect();
+  await start;
+  const signals = [];
+  h.context.fetch = (_, { signal }) => new Promise((resolve, reject) => {
+    signals.push(signal);
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  const link = h.context.enrichLinkMetadata('https://example.com', '原名');
+  const note = h.handlers.get('smart:organize-material')({}, { kind: 'note', text: '笔记' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(signals.length, 2);
+  assert.equal(h.call('set-config', { llmEnabled: false }).ok, true);
+  assert.ok(signals.every(signal => signal.aborted));
+  assert.equal((await link).title, '原名');
+  assert.equal((await note).ok, false);
+  assert.equal(live.readyState, 1);
+  h.context.closeAllTranscriptionSessions();
+});
 
 test('testing ASR waits for acknowledgement without audio, replacing a live session or retrying', async () => {
   const h = harness();
   const start = h.call('start');
   const live = h.connect();
   await start;
-  h.context.readStoredTranscriptionSettings = () => assert.fail('draft tests must not read stored credentials');
+  h.context.resolveTranscriptionConfig = () => assert.fail('draft tests must not decrypt stored credentials');
   const input = { provider: 'asr', region: 'singapore', workspaceId: 'demo', apiKey: 'draft' };
   const test = h.call('test-connection', input);
   const probe = h.sockets[1];
@@ -194,7 +278,7 @@ function rendererHarness() {
       onTranscriptionEvent: (fn) => { listener = fn; },
       finishTranscription: async () => { finishCalls++; return { ok: false, error: 'connection_closed', transcript: '已有文字 末尾' }; },
     } },
-    recordingStatus: 'recording', recordingTranscript: '已有文字', interimTranscript: '',
+    recordingStatus: 'recording', recordingTranscript: '已有文字', interimTranscript: '', transcriptionPrefix: '',
     recordingCaptureIssue: '', transcriptionStatus: 'connected', transcriptionAudioGap: false,
     transcriptionConfig: { configured: true }, recordingStartTask: { isPending: () => false },
     transcriptionStartPromise: Promise.resolve({ ok: true }),
@@ -204,6 +288,21 @@ function rendererHarness() {
   vm.runInContext(source.slice(source.indexOf('  async function finishCloudTranscription()'), source.indexOf('  function updateRecordingUi()')), context);
   return { context, event: (e) => listener(e), finishCalls: () => finishCalls };
 }
+
+test('disabled transcription ignores late events and preserves earlier text when resumed', async () => {
+  const h = rendererHarness();
+  h.context.transcriptionConfig.asrEnabled = false;
+  h.event({ type: 'transcript', final: '迟到的回调' });
+  assert.equal(h.context.recordingTranscript, '已有文字');
+  assert.match(h.context.currentRecordingFeedback(), /转写已关闭/);
+  h.context.transcriptionPrefix = h.context.recordingTranscript;
+  h.context.transcriptionConfig.asrEnabled = true;
+  h.event({ type: 'transcript', final: '继续转写' });
+  assert.equal(h.context.recordingTranscript, '已有文字 继续转写');
+  h.context.window.notchAPI.finishTranscription = async () => ({ ok: true, transcript: '继续转写' });
+  await h.context.finishCloudTranscription();
+  assert.equal(h.context.recordingTranscript, '已有文字 继续转写');
+});
 
 test('renderer follows reconnect status and still finishes a disconnected session', async () => {
   const h = rendererHarness();

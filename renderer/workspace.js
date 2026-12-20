@@ -747,6 +747,8 @@
   const transcriptionSettingsClose = document.getElementById('transcription-settings-close');
   const transcriptionSettingsCancel = document.getElementById('transcription-settings-cancel');
   const transcriptionSettingsSave = document.getElementById('transcription-settings-save');
+  const asrEnabled = document.getElementById('asr-enabled');
+  const llmEnabled = document.getElementById('llm-enabled');
   const transcriptionApiKey = document.getElementById('transcription-api-key');
   const transcriptionApiStatus = document.getElementById('transcription-api-status');
   const transcriptionApiHelp = document.getElementById('transcription-api-help');
@@ -792,6 +794,7 @@
   let pausedAt = 0;
   let pausedTotalMs = 0;
   let recordingTranscript = '';
+  let transcriptionPrefix = '';
   let interimTranscript = '';
   let recordingTimer = null;
   let recordingStopDurationMs = 0;
@@ -799,6 +802,8 @@
   let recordingDraftId = '';
   let currentAudioUrl = '';
   let transcriptionConfig = {
+    asrEnabled: false,
+    llmEnabled: false,
     configured: false,
     asrNeedsReentry: false,
     region: 'beijing',
@@ -959,23 +964,33 @@
     response: '已收到响应，但返回格式不符合要求',
     network: '连接失败，请检查网络或服务地址',
     busy: '正在测试，请稍后重试',
+    disabled: '请先开启并保存此 API',
   };
 
   function bindConnectionTest(provider, fields, readInput) {
+    const toggle = document.getElementById(provider + '-enabled');
     const button = document.getElementById(provider + '-test');
     const result = document.getElementById(provider + '-test-result');
     const hint = result.textContent;
     let revision = 0;
+    let testing = false;
+    function syncButton() {
+      button.disabled = testing || !toggle.checked || transcriptionConfig[provider + 'Enabled'] === false;
+    }
     function reset() {
       revision++;
-      result.textContent = hint;
+      syncButton();
+      result.textContent = !toggle.checked ? '' : transcriptionConfig[provider + 'Enabled'] === false
+        ? '保存开启后可测试连接' : hint;
       delete result.dataset.state;
     }
+    toggle.addEventListener('change', reset);
     for (const field of fields) field.addEventListener('input', reset);
     button.addEventListener('click', async () => {
       if (button.disabled) return;
       const current = ++revision;
-      button.disabled = true;
+      testing = true;
+      syncButton();
       button.textContent = '测试中…';
       result.textContent = '';
       delete result.dataset.state;
@@ -985,7 +1000,8 @@
       } catch {
         reply = { ok: false, error: 'network' };
       } finally {
-        button.disabled = false;
+        testing = false;
+        syncButton();
         button.textContent = '测试连接';
       }
       if (revision !== current) return;
@@ -1002,17 +1018,39 @@
     apiKey: llmApiKey.value, baseUrl: llmBaseUrl.value, model: llmModel.value,
   }));
 
+  function updateApiSwitchLabels() {
+    for (const [toggle, label] of [[asrEnabled, transcriptionApiStatus], [llmEnabled, llmApiStatus]]) {
+      const status = Domain.apiSwitchStatus(toggle.checked);
+      label.textContent = status.label;
+      label.dataset.state = status.state;
+    }
+  }
+
+  function resetApiSettingsNote() {
+    transcriptionSettingsSave.textContent = '保存';
+    transcriptionSettingsNote.classList.remove('success', 'error');
+    transcriptionSettingsNote.textContent = transcriptionConfig.asrNeedsReentry || transcriptionConfig.llmNeedsReentry
+      ? '请重新输入失效的密钥，其他密钥可留空。'
+      : '密钥会加密保存在本机。';
+  }
+
+  for (const toggle of [asrEnabled, llmEnabled]) {
+    toggle.addEventListener('change', () => {
+      updateApiSwitchLabels();
+      resetApiSettingsNote();
+    });
+  }
+
   function updateTranscriptionConfigUi() {
+    asrEnabled.checked = transcriptionConfig.asrEnabled !== false;
+    llmEnabled.checked = transcriptionConfig.llmEnabled !== false;
+    updateApiSwitchLabels();
     resetAsrTest();
     resetLlmTest();
     const statuses = Domain.apiCredentialStatuses(transcriptionConfig);
-    if (transcriptionApiStatus) {
-      transcriptionApiStatus.textContent = statuses.transcription.label;
-      transcriptionApiStatus.dataset.state = statuses.transcription.state;
-    }
-    if (llmApiStatus) {
-      llmApiStatus.textContent = statuses.llm.label;
-      llmApiStatus.dataset.state = statuses.llm.state;
+    for (const [field, status] of [[transcriptionApiKey, statuses.transcription], [llmApiKey, statuses.llm]]) {
+      field.placeholder = status.state === 'saved' ? '已配置，留空保留原密钥'
+        : status.state === 'warning' ? '需重新输入 API Key' : '未配置，请输入 API Key';
     }
     if (transcriptionRegion) transcriptionRegion.value = transcriptionConfig.region || 'beijing';
     if (transcriptionWorkspace) transcriptionWorkspace.value = transcriptionConfig.workspaceId || '';
@@ -1138,12 +1176,7 @@
     if (!transcriptionSettingsBackdrop) return;
     transcriptionSettingsOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     transcriptionSettingsBackdrop.hidden = false;
-    transcriptionSettingsNote.classList.remove('error', 'success');
-    transcriptionSettingsNote.textContent = transcriptionConfig.asrNeedsReentry || transcriptionConfig.llmNeedsReentry
-      ? '检测到旧版加密密钥，但升级后无法解密。请重新输入通义百炼与 DeepSeek 两把 API Key。'
-      : transcriptionConfig.configured || transcriptionConfig.llmConfigured
-        ? '已配置的 API Key 可留空；新输入的密钥会覆盖对应旧值。'
-        : '请分别配置通义百炼实时转写与 DeepSeek 两把 API Key。';
+    resetApiSettingsNote();
     if (transcriptionApiKey) transcriptionApiKey.value = '';
     if (llmApiKey) llmApiKey.value = '';
     updateTranscriptionConfigUi();
@@ -1170,22 +1203,14 @@
 
   async function saveTranscriptionSettings() {
     if (!window.notchAPI || !transcriptionSettingsSave) return;
-    if (
-      !transcriptionConfig.configured
-      && !transcriptionApiKey.value.trim()
-      && !transcriptionConfig.llmConfigured
-      && !llmApiKey.value.trim()
-    ) {
-      transcriptionSettingsNote.classList.add('error');
-      transcriptionSettingsNote.textContent = '请至少配置一个 API Key。';
-      return;
-    }
     transcriptionSettingsSave.disabled = true;
     transcriptionSettingsNote.classList.remove('error');
     transcriptionSettingsNote.textContent = '正在安全保存…';
     let result;
     try {
       result = await window.notchAPI.setTranscriptionConfig({
+        asrEnabled: asrEnabled.checked,
+        llmEnabled: llmEnabled.checked,
         apiKey: transcriptionApiKey.value,
         region: transcriptionRegion.value,
         workspaceId: transcriptionWorkspace.value,
@@ -1208,25 +1233,33 @@
           : '配置保存失败，请重试。';
       return;
     }
+    const wasAsrEnabled = transcriptionConfig.asrEnabled !== false;
     transcriptionConfig = result;
     if (transcriptionApiKey) transcriptionApiKey.value = '';
     if (llmApiKey) llmApiKey.value = '';
     updateTranscriptionConfigUi();
     transcriptionSettingsNote.classList.remove('error');
     transcriptionSettingsNote.classList.add('success');
-    transcriptionSettingsNote.textContent = '已安全保存。为保护密钥，输入框不会回显明文；上方状态可确认是否已配置。';
+    transcriptionSettingsNote.textContent = '设置已保存。';
     transcriptionSettingsSave.textContent = '已保存';
     setTimeout(() => {
       if (transcriptionSettingsSave) transcriptionSettingsSave.textContent = '保存';
     }, 1200);
-    if (
-      transcriptionConfig.configured
-      && ['recording', 'paused'].includes(recordingStatus)
-      && !transcriptionStartPromise
-    ) {
-      stopSpeechRecognition();
-      transcriptionStatus = 'idle';
-      transcriptionStartPromise = startCloudTranscription();
+    if (['recording', 'paused'].includes(recordingStatus)) {
+      if (result.asrEnabled === false) {
+        recordingTranscript = currentRecordingText();
+        stopSpeechRecognition();
+        stopTranscriptionAudioPipeline();
+        transcriptionStartPromise = null;
+        transcriptionStatus = 'idle';
+        transcriptionAudioGap = false;
+      } else if (result.configured && !transcriptionStartPromise) {
+        recordingTranscript = currentRecordingText();
+        stopSpeechRecognition();
+        transcriptionStartPromise = startCloudTranscription();
+      } else if (!wasAsrEnabled && !result.configured) {
+        startSpeechRecognition();
+      }
     }
     updateRecordingUi();
     renderSettingsPanel();
@@ -1270,6 +1303,8 @@
     if (recordingStartTask.isPending()) return '等待确认麦克风权限…';
     if (recordingCaptureIssue) return recordingCaptureIssue;
     if (recordingStatus === 'saving') return '正在保存录音…';
+    if (transcriptionConfig.asrEnabled === false) return recordingStatus === 'paused'
+      ? '录音已暂停' : '实时转写已关闭 · 音频仍在本机录制';
     if (transcriptionConfig.asrNeedsReentry) return '转写密钥已失效 · 请重新配置 API Key';
     if (transcriptionStatus === 'browser-error') return '未配置转写 API · 音频仍在录制';
     if (transcriptionStatus === 'error') return '转写连接失败 · 音频仍在录制';
@@ -1334,7 +1369,7 @@
     if (detailTime) detailTime.textContent = formatClock(durationMs);
     if (detailTranscript && detailTranscript.value !== text) detailTranscript.value = text;
     if (detailFeedback) detailFeedback.textContent = currentRecordingFeedback();
-    if (detailConfigure) detailConfigure.hidden = transcriptionConfig.configured && !transcriptionConfig.asrNeedsReentry;
+    if (detailConfigure) detailConfigure.hidden = transcriptionConfig.asrEnabled !== false && transcriptionConfig.configured && !transcriptionConfig.asrNeedsReentry;
     if (detailPause) {
       detailPause.textContent = recordingStatus === 'paused' ? '继续' : '暂停';
       detailPause.disabled = recordingStatus === 'saving';
@@ -1393,7 +1428,8 @@
   }
 
   async function startCloudTranscription() {
-    if (!transcriptionConfig.configured || !window.notchAPI || !mediaStream) return { ok: false, error: 'not_configured' };
+    if (transcriptionConfig.asrEnabled === false || !transcriptionConfig.configured || !window.notchAPI || !mediaStream) return { ok: false, error: 'not_configured' };
+    transcriptionPrefix = recordingTranscript;
     transcriptionStatus = 'connecting';
     startTranscriptionAudioPipeline(mediaStream);
     updateRecordingUi();
@@ -1403,7 +1439,7 @@
     } catch (error) {
       result = { ok: false, error: 'connection_failed' };
     }
-    if (recordingStatus !== 'recording' && recordingStatus !== 'paused') return result;
+    if (transcriptionConfig.asrEnabled === false || !['recording', 'paused'].includes(recordingStatus)) return result;
     if (!result || !result.ok) {
       transcriptionStatus = 'error';
       stopTranscriptionAudioPipeline();
@@ -1426,9 +1462,11 @@
     try {
       result = await window.notchAPI.finishTranscription();
     } catch (error) {
-      result = { ok: false, error: 'finish_failed', transcript: currentRecordingText() };
+      result = { ok: false, error: 'finish_failed' };
     }
-    recordingTranscript = result?.transcript || currentRecordingText();
+    recordingTranscript = result?.transcript
+      ? [transcriptionPrefix, result.transcript].filter(Boolean).join(' ')
+      : currentRecordingText();
     transcriptionStatus = result && result.ok ? 'idle' : 'error';
     interimTranscript = '';
     updateRecordingUi();
@@ -1437,9 +1475,9 @@
 
   if (window.notchAPI && typeof window.notchAPI.onTranscriptionEvent === 'function') {
     window.notchAPI.onTranscriptionEvent((event) => {
-      if (!event || !['recording', 'paused', 'saving'].includes(recordingStatus)) return;
+      if (!event || transcriptionConfig.asrEnabled === false || !['recording', 'paused', 'saving'].includes(recordingStatus)) return;
       if (event.type === 'transcript') {
-        recordingTranscript = String(event.final || '').trim();
+        recordingTranscript = [transcriptionPrefix, String(event.final || '').trim()].filter(Boolean).join(' ');
         interimTranscript = String(event.interim || '').trim();
       } else if (event.type === 'error') {
         transcriptionStatus = 'error';
@@ -1513,18 +1551,20 @@
   }
 
   function startSpeechRecognition() {
+    if (transcriptionConfig.asrEnabled === false || transcriptionConfig.configured || speechRecognition || recordingStatus !== 'recording') return;
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
       transcriptionStatus = 'browser-error';
       updateRecordingUi();
       return;
     }
-    if (speechRecognitionBlocked || recordingStatus !== 'recording') return;
+    if (speechRecognitionBlocked) return;
     const recognition = new SpeechRecognition();
     recognition.lang = 'zh-CN';
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.onresult = (event) => {
+      if (recognition !== speechRecognition) return;
       interimTranscript = '';
       for (let index = event.resultIndex; index < event.results.length; index++) {
         const text = String(event.results[index][0] && event.results[index][0].transcript || '').trim();
@@ -1538,6 +1578,7 @@
       updateRecordingUi();
     };
     recognition.onerror = (event) => {
+      if (recognition !== speechRecognition) return;
       interimTranscript = '';
       speechRecognitionError = String(event && event.error || 'unknown');
       if (['network', 'not-allowed', 'service-not-allowed', 'audio-capture'].includes(speechRecognitionError)) {
@@ -1624,7 +1665,7 @@
       selectedRecordingId = recording.id;
       persistRecordings();
       renderRecordings();
-      if (recording.transcript && window.notchAPI?.organizeMaterial) {
+      if (recording.transcript && transcriptionConfig.llmEnabled !== false && window.notchAPI?.organizeMaterial) {
         window.notchAPI.organizeMaterial({ kind: 'recording', text: recording.transcript }).then((metadata) => {
           const target = recordings.find((item) => item.id === recording.id);
           if (!target || !metadata || !metadata.ok) return;
@@ -1635,7 +1676,9 @@
         }).catch(() => {});
       }
       if (liveTranscript) {
-        liveTranscript.textContent = recording.transcript || (transcriptionConfig.configured
+        liveTranscript.textContent = recording.transcript || (transcriptionConfig.asrEnabled === false
+          ? '录音已保存 · 实时转写已关闭'
+          : transcriptionConfig.configured
           ? '录音已保存 · 暂无转写'
           : '录音已保存 · 请配置转写 API');
         liveTranscript.hidden = false;
@@ -1720,9 +1763,9 @@
       transcriptionStartPromise = null;
       transcriptionFinishPromise = null;
       beginRecordingDraft();
-      if (transcriptionConfig.configured) {
+      if (transcriptionConfig.asrEnabled !== false && transcriptionConfig.configured) {
         transcriptionStartPromise = startCloudTranscription();
-      } else {
+      } else if (transcriptionConfig.asrEnabled !== false) {
         startSpeechRecognition();
       }
       clearInterval(recordingTimer);
