@@ -221,7 +221,9 @@ function openShell(contentClass) {
   root.classList.remove('show-peek', 'show-alert');
   root.classList.add(contentClass);
   requestAnimationFrame(() => {
-    requestAnimationFrame(() => root.classList.add('is-open'));
+    requestAnimationFrame(() => {
+      if (root.classList.contains(contentClass)) root.classList.add('is-open');
+    });
   });
 }
 
@@ -322,15 +324,17 @@ api.onHover(setPointerInside);
 function openPanel() {
   openTimer = clearTimer(openTimer);
   acknowledgeAll();
+  if (alertVisible) hideAlert(alertEventId);
   api.openPanel();
 }
 
 ears.left.addEventListener('click', openPanel);
 ears.right.addEventListener('click', openPanel);
 peekElement.addEventListener('click', openPanel);
-// 耳朵之间那段正对着物理刘海 / 折叠条，点它同样是「展开面板」。
-shell.addEventListener('click', () => {
-  if (metrics.mode === 'live' || metrics.mode === 'peek') openPanel();
+// 提醒出现时顶部仍是面板入口，下方卡片保留任务跳转行为。
+shell.addEventListener('click', (event) => {
+  if (metrics.mode === 'alert' && event.clientY >= metrics.menuBarHeight) return;
+  if (metrics.mode !== 'hidden') openPanel();
 });
 
 // ---------- 提醒 ----------

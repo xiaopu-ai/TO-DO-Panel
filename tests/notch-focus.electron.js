@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, ipcMain } = require('electron');
 
 const isolatedUserData = process.env.TODO_TEST_USER_DATA || fs.mkdtempSync(path.join(os.tmpdir(), 'to-do-panel-electron-test-'));
 app.setPath('userData', isolatedUserData);
@@ -21,10 +21,52 @@ process.on('uncaughtException', (error) => { diagnostic(error.stack); app.exit(1
 // Windows keeps Chromium's files locked until process exit. The parent test runner
 // cleans up the isolated profile after the child has exited, never in will-quit.
 
+async function checkIslandAlertClicks() {
+  const island = new BrowserWindow({
+    width: 380, height: 102, frame: false, show: false,
+    webPreferences: { preload: path.join(__dirname, '..', 'preload-island.js'), backgroundThrottling: false },
+  });
+  const actions = [];
+  const open = () => actions.push('panel');
+  ipcMain.on('island:open-panel', open);
+  ipcMain.handle('task-notification:activate', (_, id) => { actions.push(id); return true; });
+  try {
+    await island.loadFile(path.join(__dirname, '..', 'renderer', 'island.html'));
+    const page = island.webContents;
+    page.send('island:layout', { mode: 'alert', centerX: 190, menuBarHeight: 38, coreWidth: 200 });
+    for (const [eventId, y] of [['top', 18], ['task', 68]]) {
+      page.send('task-notification:show', { eventId, source: 'codex' });
+      const dismissed = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('提醒未收起 ' + eventId)), 5000);
+        ipcMain.once('task-notification:dismissed', (_, id) => {
+          clearTimeout(timer);
+          resolve(id);
+        });
+      });
+      const click = page.executeJavaScript(`
+        (async () => {
+          await new Promise(requestAnimationFrame);
+          await new Promise(requestAnimationFrame);
+          const target = document.elementFromPoint(190, ${y});
+          target.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 190, clientY: ${y} }));
+        })()
+      `);
+      const [id] = await Promise.all([dismissed, click]);
+      assert.equal(id, eventId);
+    }
+    assert.deepEqual(actions, process.platform === 'win32' ? ['panel'] : ['panel', 'task']);
+  } finally {
+    ipcMain.removeListener('island:open-panel', open);
+    ipcMain.removeHandler('task-notification:activate');
+    island.destroy();
+  }
+}
+
 async function main() {
   diagnostic('Renderer test: waiting for Electron');
   await app.whenReady();
   diagnostic('Renderer test: Electron ready');
+  await checkIslandAlertClicks();
   const window = new BrowserWindow({
     width: 200,
     height: 38,
